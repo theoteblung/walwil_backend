@@ -1,0 +1,23 @@
+services:
+  wala-wili-backend:
+    build: .
+    container_name: wala_wili_backend
+    ports:
+      - "8000:8000"
+    # Option A: mount your real config.ini (simplest for local dev).
+    volumes:
+      - ./config.ini:/app/config.ini:ro
+    # Option B: OR comment out the volume above and pass keys as env vars
+    # (uncomment and fill in). Env vars override config.ini.
+    # environment:
+    #   - GOOGLE_MAPS_API_KEY=your_key
+    #   - LLM_PROVIDER=gemini
+    #   - LLM_GEMINI_API_KEY=your_key
+    #   - LLM_GEMINI_MODEL=gemini-2.0-flash
+    #   - SERVER_DEBUG=false
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; urllib.request.urlopen('http://localhost:8000/health'); sys.exit(0)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

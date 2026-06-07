@@ -1,0 +1,69 @@
+; =====================================================================
+;  WALA WILI BACKEND - CONFIGURATION TEMPLATE
+; ---------------------------------------------------------------------
+;  HOW TO USE:
+;    1. Copy this file:   cp config.ini.example config.ini
+;    2. Fill in your real API keys in config.ini
+;    3. config.ini is gitignored and will NOT be pushed.
+;
+;  Every value below can ALSO be overridden by an environment variable
+;  (handy for Docker). Env var name = SECTION_KEY in upper case.
+;  e.g.  [google_maps] api_key  ->  GOOGLE_MAPS_API_KEY
+; =====================================================================
+
+[google_maps]
+; One key with these APIs enabled: Geocoding API, Places API (New), Routes API.
+api_key = YOUR_GOOGLE_MAPS_API_KEY
+
+[llm]
+; Which provider to use: "local" (default, free), "gemini", or "claude".
+;   local  -> a model served on your machine (LM Studio or Apple MLX)
+;   gemini -> Google Gemini cloud API   (client deployment)
+;   claude -> Anthropic Claude cloud API (client deployment)
+provider = local
+
+; --- Local model (provider = local) ---------------------------------
+; FREE testing. Works with any OpenAI-compatible local server:
+;   * LM Studio: load a model, open the Developer/Local Server tab, Start
+;     Server, and set the port below to match (LM Studio default is 1234).
+;   * Apple MLX:  mlx_lm.server --model <repo> --port 8080
+; No API key needed.
+local_base_url = http://localhost:8080/v1
+; "auto" asks the local server which model is loaded (recommended for LM Studio,
+; whose model ids vary). Or hard-code an id, e.g. a HF repo for MLX or the id
+; from:  curl http://localhost:8080/v1/models
+local_model = auto
+local_timeout = 120
+
+; --- Gemini (Google AI Studio key) ---
+gemini_api_key = YOUR_GEMINI_API_KEY
+; gemini-2.0-flash is the cheapest capable model for testing.
+gemini_model = gemini-2.0-flash
+
+; --- Claude (Anthropic key) - only needed if provider = claude ---
+claude_api_key = YOUR_CLAUDE_API_KEY
+; Haiku is the cheapest Claude model.
+claude_model = claude-haiku-4-5-20251001
+
+[itinerary]
+; Stops per day before meal slots are added.
+stops_per_day = 4
+; How many of the user's highest-scoring categories to search Google for.
+candidate_categories = 6
+; Only categories whose slider value is >= this are considered "wanted".
+slider_threshold = 0.15
+; Candidate scoring weights (should sum to ~1.0).
+score_slider_weight = 0.55
+score_rating_weight = 0.30
+score_popularity_weight = 0.15
+; If true and the LLM call fails/has no key, build a deterministic itinerary
+; so the server stays testable. Set false to surface the raw error instead.
+allow_fallback = true
+
+[server]
+host = 0.0.0.0
+port = 8000
+; debug = true enables Flask auto-reload + verbose tracebacks. Turn OFF in prod.
+debug = true
+; DEBUG | INFO | WARNING | ERROR
+log_level = DEBUG

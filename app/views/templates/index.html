@@ -1,0 +1,544 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Wala Wili - Itinerary Tester</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --line:#e3e6ea; --accent:#2563eb; --muted:#6b7280; }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+         margin:0; background:var(--bg); color:#111; }
+  header { background:#111827; color:#fff; padding:16px 24px; }
+  header h1 { margin:0; font-size:18px; }
+  .wrap { max-width:1080px; margin:0 auto; padding:24px; display:grid;
+          grid-template-columns: 360px 1fr; gap:24px; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+  .panel h2 { font-size:14px; text-transform:uppercase; letter-spacing:.04em;
+              color:var(--muted); margin:0 0 12px; }
+  label { font-size:13px; display:block; margin:10px 0 4px; }
+  input[type=text], input[type=number], select {
+    width:100%; padding:8px; border:1px solid var(--line); border-radius:8px; font-size:14px; }
+  .slider-row { display:flex; align-items:center; gap:8px; margin:6px 0; }
+  .slider-row span.name { flex:1; font-size:13px; }
+  .slider-row span.val { width:34px; text-align:right; font-variant-numeric:tabular-nums;
+                          font-size:12px; color:var(--accent); }
+  input[type=range] { width:120px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:8px;
+           padding:12px 16px; font-size:15px; cursor:pointer; width:100%; margin-top:14px; }
+  button:disabled { opacity:.5; cursor:default; }
+  .suggestions { border:1px solid var(--line); border-radius:8px; margin-top:2px;
+                 background:#fff; max-height:160px; overflow:auto; }
+  .suggestions div { padding:8px; font-size:13px; cursor:pointer; }
+  .suggestions div:hover { background:#eef2ff; }
+  .day-card { background:var(--card); border:1px solid var(--line); border-radius:12px;
+              padding:16px; margin-bottom:16px; }
+  .day-card h3 { margin:0 0 4px; }
+  .day-card .summary { color:var(--muted); font-size:13px; margin:0 0 12px; }
+  .stop { border:1px solid var(--line); border-radius:8px; padding:10px; margin-bottom:8px;
+          display:flex; gap:10px; align-items:flex-start; }
+  .stop .time { font-weight:600; font-size:13px; white-space:nowrap; color:var(--accent); }
+  .stop .body { flex:1; }
+  .stop .body .nm { font-weight:600; font-size:14px; }
+  .stop .body .desc { font-size:13px; color:var(--muted); }
+  .stop .rm { color:#b91c1c; cursor:pointer; font-size:13px; }
+  .stop .reorder { display:flex; flex-direction:column; gap:2px; }
+  .stop .drag { cursor:grab; color:#9aa3af; font-size:16px; user-select:none; padding:0 2px; align-self:center; }
+  .stop.dragging { opacity:.5; }
+  .stop.drop-target { border-color:var(--accent); box-shadow:0 0 0 2px rgba(37,99,235,.2); }
+  .add-wrap { position:relative; margin-top:8px; }
+  .add-input { width:100%; padding:8px; border:1px solid var(--line); border-radius:8px; font-size:14px; }
+  .add-sug { position:absolute; left:0; right:0; z-index:5; }
+  .stop .reorder button { width:24px; height:20px; padding:0; margin:0; background:#eef2ff;
+        color:var(--accent); border:1px solid var(--line); border-radius:4px; font-size:11px;
+        line-height:1; cursor:pointer; }
+  .stop .reorder button:disabled { opacity:.3; cursor:default; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .muted { color:var(--muted); font-size:12px; }
+  .add-box { margin-top:8px; display:flex; gap:6px; }
+  .add-box input { flex:1; }
+  .add-box button { width:auto; margin:0; padding:8px 12px; }
+  .transports { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:4px; }
+  .transports label { font-size:13px; margin:0; display:flex; align-items:center; gap:4px; }
+  .transports input { width:auto; }
+  .day-map { width:100%; height:260px; border:1px solid var(--line); border-radius:8px;
+             margin:8px 0 4px; background:#eef2f6; }
+  .maps-link { display:inline-block; font-size:13px; color:var(--accent); text-decoration:none;
+               margin:2px 0 4px; }
+  .maps-link:hover { text-decoration:underline; }
+  .stop.hotel-stop { background:#f0fdf4; border-color:#bbf7d0; }
+  .hotel-tag { display:inline-block; background:#16a34a; color:#fff; font-size:11px;
+               padding:1px 6px; border-radius:4px; margin-right:4px; }
+  .hotel-add-btn { width:auto; margin-top:6px; padding:6px 10px; font-size:13px;
+                   background:#f0fdf4; color:#16a34a; border:1px solid #bbf7d0;
+                   border-radius:8px; cursor:pointer; }
+  .hotel-add-btn:hover { background:#dcfce7; }
+  pre { background:#0b1020; color:#9ece6a; padding:12px; border-radius:8px; overflow:auto;
+        font-size:12px; max-height:240px; }
+</style>
+</head>
+<body>
+<header><h1>Wala Wili - Itinerary Tester</h1></header>
+<div class="wrap">
+
+  <!-- LEFT: inputs -->
+  <div class="panel">
+    <h2>Trip</h2>
+
+    <label>Destination (city / place / country)</label>
+    <input type="text" id="destInput" placeholder="e.g. Ubud, Bali" autocomplete="off" />
+    <div class="suggestions" id="destSug" style="display:none"></div>
+
+    <label>Hotel (optional)</label>
+    <input type="text" id="hotelInput" placeholder="search a hotel" autocomplete="off" />
+    <div class="suggestions" id="hotelSug" style="display:none"></div>
+
+    <div class="grid2">
+      <div><label>People</label><input type="number" id="party" value="2" min="1" /></div>
+      <div><label>Days</label><input type="number" id="days" value="3" min="1" max="30" /></div>
+    </div>
+    <div class="grid2">
+      <div><label>Day starts</label>
+        <select id="startHour"></select></div>
+      <div><label>Day ends</label>
+        <select id="endHour"></select></div>
+    </div>
+    <div>
+      <label>Budget</label>
+      <select id="budget">
+        <option value="low">Low</option>
+        <option value="medium" selected>Medium</option>
+        <option value="high">High</option>
+      </select>
+    </div>
+    <label>Transport (select one or more)</label>
+    <div id="transports" class="transports">
+      <label><input type="checkbox" value="walking" checked /> Walking</label>
+      <label><input type="checkbox" value="driving" /> Driving</label>
+      <label><input type="checkbox" value="bicycling" /> Bicycling</label>
+      <label><input type="checkbox" value="train" checked /> Public Train</label>
+      <label><input type="checkbox" value="bus" /> Public Bus</label>
+    </div>
+
+    <h2 style="margin-top:18px">Interests (0 - 1)</h2>
+    <div id="sliders"></div>
+
+    <button id="genBtn">Generate Itinerary</button>
+    <p class="muted" id="status"></p>
+  </div>
+
+  <!-- RIGHT: output -->
+  <div>
+    <div id="output"></div>
+    <div class="panel" id="debugPanel" style="display:none">
+      <h2>Debug report</h2>
+      <pre id="debug"></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+const API = "";  // same origin
+let dest = null, hotel = null, itinerary = null, destCountry = "", dragCtx = null;
+
+// ---- build sliders from the category endpoint ----
+async function loadCategories() {
+  const res = await fetch(`${API}/api/categories`);
+  const data = await res.json();
+  const box = document.getElementById("sliders");
+  data.categories.filter(c => !c.is_lodging).forEach(c => {
+    const row = document.createElement("div");
+    row.className = "slider-row";
+    row.innerHTML = `<span class="name" title="${c.label_id}">${c.label_en}</span>
+      <input type="range" min="0" max="1" step="0.05" value="0" data-key="${c.key}" />
+      <span class="val">0.0</span>`;
+    const range = row.querySelector("input");
+    const val = row.querySelector(".val");
+    range.addEventListener("input", () => val.textContent = (+range.value).toFixed(1));
+    box.appendChild(row);
+  });
+}
+
+// ---- location autocomplete wiring (optional region filter) ----
+function wireAutocomplete(inputId, sugId, onPick, getRegion) {
+  const input = document.getElementById(inputId);
+  const sug = document.getElementById(sugId);
+  let t;
+  input.addEventListener("input", () => {
+    clearTimeout(t);
+    const q = input.value.trim();
+    if (q.length < 2) { sug.style.display = "none"; return; }
+    t = setTimeout(async () => {
+      const region = getRegion ? (getRegion() || "") : "";
+      let url = `${API}/api/places/autocomplete?q=${encodeURIComponent(q)}`;
+      if (region) url += `&region=${encodeURIComponent(region)}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      sug.innerHTML = "";
+      (data.suggestions || []).forEach(s => {
+        const d = document.createElement("div");
+        d.textContent = s.description;
+        d.onclick = () => {
+          input.value = s.description;
+          sug.style.display = "none";
+          onPick({ name: s.description, place_id: s.place_id });
+        };
+        sug.appendChild(d);
+      });
+      sug.style.display = data.suggestions?.length ? "block" : "none";
+    }, 250);
+  });
+}
+
+// When a destination is chosen, resolve its country so hotel/place searches
+// can be filtered to that country.
+async function fetchDestCountry(name) {
+  try {
+    const res = await fetch(`${API}/api/places/geocode?q=${encodeURIComponent(name)}`);
+    const d = await res.json();
+    destCountry = d.country || "";
+  } catch (e) { destCountry = ""; }
+}
+
+// ---- collect inputs + call generate ----
+async function generate() {
+  const status = document.getElementById("status");
+  const destName = document.getElementById("destInput").value.trim();
+  if (!destName) { status.textContent = "Enter a destination first."; return; }
+
+  const sliders = {};
+  document.querySelectorAll("#sliders input[type=range]").forEach(r => {
+    if (+r.value > 0) sliders[r.dataset.key] = +r.value;
+  });
+  if (!Object.keys(sliders).length) { status.textContent = "Move at least one slider above 0."; return; }
+
+  const transports = [...document.querySelectorAll("#transports input:checked")].map(c => c.value);
+  if (!transports.length) { status.textContent = "Pick at least one transport."; return; }
+
+  const body = {
+    destination: dest || { name: destName, place_id: "" },
+    hotel: hotel || { name: document.getElementById("hotelInput").value.trim(), place_id: "" },
+    sliders,
+    party_size: +document.getElementById("party").value,
+    days: +document.getElementById("days").value,
+    transports,
+    start_hour: +document.getElementById("startHour").value,
+    end_hour: +document.getElementById("endHour").value,
+    budget: document.getElementById("budget").value
+  };
+
+  document.getElementById("genBtn").disabled = true;
+  status.textContent = "Generating...";
+  try {
+    const res = await fetch(`${API}/api/itinerary/generate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) { status.textContent = "Error: " + (data.error || res.status); return; }
+    itinerary = data;
+    status.textContent = `Done (provider: ${data.provider_used}).`;
+    addHotelBookends(data);
+    renderItinerary(data);
+  } catch (e) {
+    status.textContent = "Request failed: " + e.message;
+  } finally {
+    document.getElementById("genBtn").disabled = false;
+  }
+}
+
+// ---- render editable day cards ----
+function renderItinerary(data) {
+  const out = document.getElementById("output");
+  out.innerHTML = "";
+  data.days.forEach((day, di) => {
+    recomputeTimes(day);
+    const card = document.createElement("div");
+    card.className = "day-card";
+    card.innerHTML = `<h3>Day ${day.day_number}: ${day.title}</h3>
+                      <p class="summary">${day.summary || ""}</p>`;
+    const list = document.createElement("div");
+    day.stops.forEach((s, si) => list.appendChild(stopEl(day, s, di, si)));
+    card.appendChild(list);
+
+    // per-day route map
+    const mapDiv = document.createElement("div");
+    mapDiv.className = "day-map";
+    mapDiv.id = `daymap-${di}`;
+    card.appendChild(mapDiv);
+
+    // zero-setup fallback: open the day's route in Google Maps
+    const link = gmapsDirUrl(day);
+    if (link) {
+      const a = document.createElement("a");
+      a.href = link; a.target = "_blank"; a.rel = "noopener";
+      a.className = "maps-link";
+      a.textContent = "↗ Open this day's route in Google Maps";
+      card.appendChild(a);
+    }
+
+    // add-place box with autocomplete dropdown (like the hotel search)
+    const add = document.createElement("div");
+    add.className = "add-wrap";
+    add.innerHTML = `<input type="text" class="add-input" placeholder="add a place..." autocomplete="off" />
+                     <div class="suggestions add-sug" style="display:none"></div>`;
+    const addInput = add.querySelector(".add-input");
+    const addSug = add.querySelector(".add-sug");
+    let at;
+    addInput.addEventListener("input", () => {
+      clearTimeout(at);
+      const q = addInput.value.trim();
+      if (q.length < 2) { addSug.style.display = "none"; return; }
+      at = setTimeout(async () => {
+        let url = `${API}/api/places/autocomplete?q=${encodeURIComponent(q)}`;
+        if (destCountry) url += `&region=${encodeURIComponent(destCountry)}`;
+        const r = await (await fetch(url)).json();
+        addSug.innerHTML = "";
+        (r.suggestions || []).forEach(s => {
+          const d = document.createElement("div");
+          d.textContent = s.description;
+          d.onclick = async () => {
+            addSug.style.display = "none"; addInput.value = "";
+            // resolve coordinates for the chosen place, then add it
+            const det = await (await fetch(`${API}/api/places/details?place_id=${encodeURIComponent(s.place_id)}`)).json();
+            if (det && det.lat) {
+              day.stops.push({ name: det.name || s.description, place_id: det.place_id,
+                lat: det.lat, lng: det.lng, arrival_time: "", duration_minutes: 60,
+                category_key: "", travel_mode: "driving", rating: det.rating || 0,
+                description: s.description, source: "user_added" });
+              renderItinerary(itinerary);
+            }
+          };
+          addSug.appendChild(d);
+        });
+        addSug.style.display = r.suggestions?.length ? "block" : "none";
+      }, 250);
+    });
+    card.appendChild(add);
+
+    // quick "add hotel stop" - inserts a hotel card the user can drag anywhere
+    if (itinerary && itinerary.hotel && itinerary.hotel.lat) {
+      const hb = document.createElement("button");
+      hb.className = "hotel-add-btn";
+      hb.textContent = "+ add hotel stop";
+      hb.onclick = () => {
+        // insert before the trailing hotel bookend if present, else at the end
+        const last = day.stops[day.stops.length - 1];
+        const idx = (last && last.source === "hotel") ? day.stops.length - 1 : day.stops.length;
+        day.stops.splice(idx, 0, hotelStop(itinerary.hotel));
+        renderItinerary(itinerary);
+      };
+      card.appendChild(hb);
+    }
+    out.appendChild(card);
+  });
+
+  document.getElementById("debug").textContent = JSON.stringify(data.debug, null, 2);
+  document.getElementById("debugPanel").style.display = "block";
+
+  // Draw a route map per day (once the Google Maps script has loaded).
+  data.days.forEach((day, di) => drawDayMap(day, di));
+}
+
+// Build a hotel "stop" object used as a card.
+function hotelStop(h) {
+  return { name: h.name || "Hotel", place_id: h.place_id || "", lat: +h.lat, lng: +h.lng,
+    arrival_time: "", duration_minutes: 0, category_key: "hotel", travel_mode: "driving",
+    description: "Start / end at hotel", rating: 0, source: "hotel" };
+}
+
+// Add the hotel as the first and last card of each day (once). The user can then
+// drag a hotel card into the middle, remove it, or add another via search.
+function addHotelBookends(data) {
+  const h = data.hotel;
+  if (!h || !h.lat) return;
+  data.days.forEach(day => {
+    if (!day.stops.length || day.stops[0].source !== "hotel")
+      day.stops.unshift(hotelStop(h));
+    if (day.stops[day.stops.length - 1].source !== "hotel")
+      day.stops.push(hotelStop(h));
+  });
+}
+
+// Map a day's per-leg modes to a single Google travel mode for the route line.
+function gmodeFor(day) {
+  const modes = new Set(day.stops.map(s => s.travel_mode));
+  if (modes.has("driving")) return "DRIVING";
+  if (modes.has("bicycling")) return "BICYCLING";
+  if (modes.has("walking")) return "WALKING";
+  return "TRANSIT";   // train/bus/transit
+}
+
+function legMode(mode) {
+  return ({ walking: "WALKING", bicycling: "BICYCLING", driving: "DRIVING",
+            train: "TRANSIT", bus: "TRANSIT", transit: "TRANSIT" }[mode]) || "DRIVING";
+}
+
+function drawPolyline(map, a, b) {
+  new google.maps.Polyline({ path: [a, b], map, geodesic: true,
+    strokeColor: "#2563eb", strokeOpacity: 0.7, strokeWeight: 3 });
+}
+
+// Draw ONE leg following roads. Tries the chosen mode, then DRIVING, then a
+// straight line - so the route follows roads wherever Google can route it
+// (transit often isn't available in places like Bali).
+function drawLeg(map, ds, a, b, mode) {
+  const renderer = new google.maps.DirectionsRenderer({ map, suppressMarkers: true,
+    preserveViewport: true, polylineOptions: { strokeColor: "#2563eb", strokeWeight: 4 } });
+  const tryMode = (m, next) => ds.route(
+    { origin: a, destination: b, travelMode: m },
+    (res, st) => { if (st === "OK") renderer.setDirections(res); else next(); });
+  tryMode(legMode(mode), () => tryMode("DRIVING", () => drawPolyline(map, a, b)));
+}
+
+// Render markers + a road-following route for one day. The hotel cards are now
+// part of day.stops, so the route simply follows the stop order; hotel stops
+// get a green "H" marker, other stops get sequential numbers.
+function drawDayMap(day, di) {
+  if (!window.google || !google.maps) return;     // script not loaded yet
+  const el = document.getElementById(`daymap-${di}`);
+  if (!el || !day.stops.length) return;
+  const map = new google.maps.Map(el, { mapTypeControl: false, streetViewControl: false });
+  const bounds = new google.maps.LatLngBounds();
+  const ds = new google.maps.DirectionsService();
+
+  let num = 0;
+  day.stops.forEach(s => {
+    const pos = { lat: +s.lat, lng: +s.lng };
+    if (s.source === "hotel") {
+      new google.maps.Marker({ position: pos, map, label: "H", title: s.name,
+        icon: { path: google.maps.SymbolPath.CIRCLE, scale: 9, fillColor: "#16a34a",
+          fillOpacity: 1, strokeColor: "#fff", strokeWeight: 2 } });
+    } else {
+      num += 1;
+      new google.maps.Marker({ position: pos, map, label: String(num), title: s.name });
+    }
+    bounds.extend(pos);
+  });
+  map.fitBounds(bounds);
+
+  // Draw each consecutive leg (leg mode = the destination stop's travel_mode).
+  for (let k = 0; k < day.stops.length - 1; k++) {
+    const a = { lat: +day.stops[k].lat, lng: +day.stops[k].lng };
+    const b = { lat: +day.stops[k + 1].lat, lng: +day.stops[k + 1].lng };
+    drawLeg(map, ds, a, b, day.stops[k + 1].travel_mode);
+  }
+}
+
+// Called by the Google Maps script once it finishes loading.
+function initMaps() { if (itinerary) renderItinerary(itinerary); }
+
+// Build a Google Maps directions URL for a day (works with NO API key / APIs -
+// it just opens Google Maps in a new tab). This is the fallback when the
+// embedded map can't load.
+function gmapsDirUrl(day) {
+  const pts = day.stops.filter(s => s.lat && s.lng);
+  if (pts.length < 2) return null;
+  const tm = { DRIVING: "driving", WALKING: "walking", BICYCLING: "bicycling", TRANSIT: "transit" }[gmodeFor(day)];
+  const coords = s => `${s.lat},${s.lng}`;
+  // Follow the card order (hotel bookends are already first/last in the list).
+  const origin = coords(pts[0]);
+  const dest = coords(pts[pts.length - 1]);
+  const mids = pts.slice(1, -1).map(coords).join("|");
+  let url = `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${dest}&travelmode=${tm}`;
+  if (mids) url += `&waypoints=${encodeURIComponent(mids)}`;
+  return url;
+}
+
+// Re-sequence arrival times from 09:00 using each stop's own duration.
+// Runs after any reorder / add / remove so the clock stays sensible.
+function recomputeTimes(day) {
+  let clock = (+document.getElementById("startHour").value || 9) * 60;
+  day.stops.forEach(s => {
+    const h = String(Math.floor(clock / 60)).padStart(2, "0");
+    const m = String(clock % 60).padStart(2, "0");
+    s.arrival_time = `${h}:${m}`;
+    const dur = Number.isFinite(s.duration_minutes) ? s.duration_minutes : 60;
+    clock += dur + 30;
+  });
+}
+
+// Move a stop up or down within its day, then re-render.
+function moveStop(day, si, delta) {
+  const ni = si + delta;
+  if (ni < 0 || ni >= day.stops.length) return;
+  const [moved] = day.stops.splice(si, 1);
+  day.stops.splice(ni, 0, moved);
+  renderItinerary(itinerary);
+}
+
+function stopEl(day, s, di, si) {
+  const el = document.createElement("div");
+  el.className = "stop";
+  el.draggable = true;
+  const isHotel = s.source === "hotel";
+  if (isHotel) el.classList.add("hotel-stop");
+  const mode = s.travel_mode ? `· ${s.travel_mode}` : "";
+  const meta = isHotel
+    ? `<span class="hotel-tag">Hotel</span> Start / end point`
+    : `${s.duration_minutes} min ${s.rating ? "· ★" + s.rating : ""} ${mode}`;
+  const nameHtml = isHotel
+    ? `<div class="nm">${s.name}</div>`
+    : `<div class="nm" contenteditable="true">${s.name}</div>
+       <div class="desc" contenteditable="true">${s.description || ""}</div>`;
+  el.innerHTML = `<div class="drag" title="drag to reorder">⠿</div>
+     <div class="reorder">
+       <button class="up" title="move up" ${si === 0 ? "disabled" : ""}>▲</button>
+       <button class="down" title="move down" ${si === day.stops.length - 1 ? "disabled" : ""}>▼</button>
+     </div>
+     <div class="time">${s.arrival_time || "--:--"}</div>
+     <div class="body">
+       ${nameHtml}
+       <div class="muted">${meta}</div>
+     </div>
+     <div class="rm">remove</div>`;
+  el.querySelector(".up").onclick = () => moveStop(day, si, -1);
+  el.querySelector(".down").onclick = () => moveStop(day, si, 1);
+  el.querySelector(".rm").onclick = () => { day.stops.splice(si, 1); renderItinerary(itinerary); };
+
+  // ---- drag to reorder (within the same day) ----
+  el.addEventListener("dragstart", e => {
+    dragCtx = { day, from: si };
+    e.dataTransfer.effectAllowed = "move";
+    el.classList.add("dragging");
+  });
+  el.addEventListener("dragend", () => el.classList.remove("dragging"));
+  el.addEventListener("dragover", e => {
+    if (dragCtx && dragCtx.day === day) { e.preventDefault(); el.classList.add("drop-target"); }
+  });
+  el.addEventListener("dragleave", () => el.classList.remove("drop-target"));
+  el.addEventListener("drop", e => {
+    e.preventDefault();
+    el.classList.remove("drop-target");
+    if (!dragCtx || dragCtx.day !== day || dragCtx.from === si) return;
+    const [moved] = day.stops.splice(dragCtx.from, 1);
+    day.stops.splice(si, 0, moved);
+    dragCtx = null;
+    renderItinerary(itinerary);
+  });
+  return el;
+}
+
+// Fill the start/end hour dropdowns (00:00 - 24:00).
+function populateHours() {
+  const sh = document.getElementById("startHour");
+  const eh = document.getElementById("endHour");
+  for (let h = 0; h <= 24; h++) {
+    const label = String(h).padStart(2, "0") + ":00";
+    sh.add(new Option(label, h));
+    eh.add(new Option(label, h));
+  }
+  sh.value = 9;
+  eh.value = 21;
+}
+
+wireAutocomplete("destInput", "destSug", p => { dest = p; fetchDestCountry(p.name); });
+wireAutocomplete("hotelInput", "hotelSug", p => hotel = p, () => destCountry);
+document.getElementById("genBtn").onclick = generate;
+populateHours();
+loadCategories();
+</script>
+<script async
+  src="https://maps.googleapis.com/maps/api/js?key={{ maps_key }}&callback=initMaps"></script>
+</body>
+</html>

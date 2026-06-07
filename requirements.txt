@@ -1,0 +1,14 @@
+# --- Web framework ---
+Flask==3.0.3
+Flask-Cors==4.0.1
+gunicorn==22.0.0          # production WSGI server (used in Docker)
+
+# --- HTTP / Google Maps Platform REST calls ---
+requests==2.32.3
+
+# --- LLM providers (both installed; you pick one in config.ini) ---
+google-generativeai==0.8.3   # Gemini  (cheapest, default)
+anthropic==0.39.0            # Claude  (optional alternative)
+
+# --- Config / env ---
+python-dotenv==1.0.1
