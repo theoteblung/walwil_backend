@@ -214,6 +214,69 @@ class GoogleMapsService:
             raise GoogleMapsError(str(exc)) from exc
 
     # ------------------------------------------------------------------ #
+    # Routes API - detect whether a drive between two cities requires a
+    # ferry crossing (e.g. Surabaya -> Bali via Ketapang-Gilimanuk). We use
+    # this to decide if the day-1 arrival cards should include a ferry leg.
+    # ------------------------------------------------------------------ #
+    def route_summary(
+        self,
+        origin: Dict[str, float],
+        destination: Dict[str, float],
+        travel_mode: str = "DRIVE",
+    ) -> Dict[str, Any]:
+        """
+        Return {distance_km, duration_minutes, has_ferry} for a single route.
+        On failure returns {has_ferry: False} so the caller never crashes.
+        """
+        log.debug("route_summary(%s -> %s, mode=%s)", origin, destination, travel_mode)
+        headers = {
+            "Content-Type": "application/json",
+            "X-Goog-Api-Key": self.api_key,
+            "X-Goog-FieldMask": ",".join([
+                "routes.duration",
+                "routes.distanceMeters",
+                "routes.legs.steps.travelMode",
+                "routes.legs.steps.transitDetails",
+                "routes.warnings",
+            ]),
+        }
+        body = {
+            "origin": {"location": {"latLng": {
+                "latitude": origin["lat"], "longitude": origin["lng"]}}},
+            "destination": {"location": {"latLng": {
+                "latitude": destination["lat"], "longitude": destination["lng"]}}},
+            "travelMode": travel_mode,
+        }
+        try:
+            resp = requests.post(_ROUTES_URL, headers=headers, json=body, timeout=_TIMEOUT)
+            data = resp.json()
+            route = (data.get("routes") or [{}])[0]
+            steps_have_ferry = False
+            for leg in route.get("legs", []) or []:
+                for step in leg.get("steps", []) or []:
+                    if step.get("travelMode") == "FERRY":
+                        steps_have_ferry = True
+                        break
+                if steps_have_ferry:
+                    break
+            warning_has_ferry = any(
+                "ferr" in str(w).lower() for w in route.get("warnings", []) or []
+            )
+            dur = route.get("duration", "0s")
+            try:
+                duration_seconds = int(str(dur).rstrip("s"))
+            except ValueError:
+                duration_seconds = 0
+            return {
+                "distance_km": (route.get("distanceMeters", 0) or 0) / 1000.0,
+                "duration_minutes": duration_seconds // 60,
+                "has_ferry": bool(steps_have_ferry or warning_has_ferry),
+            }
+        except Exception as exc:  # noqa: BLE001
+            log.warning("route_summary failed (%s); assuming no ferry", exc)
+            return {"distance_km": 0.0, "duration_minutes": 0, "has_ferry": False}
+
+    # ------------------------------------------------------------------ #
     # Routes API - optimize the order of a day's stops (TSP, <=25 waypoints)
     # ------------------------------------------------------------------ #
     def optimize_order(

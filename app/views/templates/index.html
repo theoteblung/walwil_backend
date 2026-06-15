@@ -61,6 +61,18 @@
   .transports { display:flex; flex-wrap:wrap; gap:6px 14px; margin-top:4px; }
   .transports label { font-size:13px; margin:0; display:flex; align-items:center; gap:4px; }
   .transports input { width:auto; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }
+  .chip { padding:6px 10px; border:1px solid var(--line); border-radius:999px;
+          background:#fff; font-size:12px; cursor:pointer; user-select:none; color:#374151; }
+  .chip:hover { border-color:#c7d2fe; }
+  .chip.on { background:#eef2ff; border-color:var(--accent); color:var(--accent); font-weight:600; }
+  .secondary-btn { background:#eef2ff; color:var(--accent); border:1px solid #c7d2fe;
+                   width:auto; padding:8px 12px; font-size:13px; margin-top:8px; }
+  .secondary-btn:hover { background:#dbeafe; }
+  .custom-cats { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .custom-cat { padding:4px 8px; border-radius:6px; background:#fef3c7;
+                color:#92400e; font-size:11px; border:1px solid #fde68a; }
+  .arrival-grid { display:grid; grid-template-columns:120px 1fr; gap:8px; align-items:end; }
   .day-map { width:100%; height:260px; border:1px solid var(--line); border-radius:8px;
              margin:8px 0 4px; background:#eef2f6; }
   .maps-link { display:inline-block; font-size:13px; color:var(--accent); text-decoration:none;
@@ -111,7 +123,7 @@
         <option value="high">High</option>
       </select>
     </div>
-    <label>Transport (select one or more)</label>
+    <label>Transport during trip (select one or more)</label>
     <div id="transports" class="transports">
       <label><input type="checkbox" value="walking" checked /> Walking</label>
       <label><input type="checkbox" value="driving" /> Driving</label>
@@ -120,8 +132,78 @@
       <label><input type="checkbox" value="bus" /> Public Bus</label>
     </div>
 
-    <h2 style="margin-top:18px">Interests (0 - 1)</h2>
-    <div id="sliders"></div>
+    <h2 style="margin-top:18px">How will you arrive?</h2>
+    <div class="arrival-grid">
+      <div>
+        <label>Mode</label>
+        <select id="arrivalMode">
+          <option value="">(skip)</option>
+          <option value="flight">Flight</option>
+          <option value="driving">Driving</option>
+          <option value="train">Train</option>
+          <option value="bus">Bus</option>
+          <option value="ferry">Ferry</option>
+        </select>
+      </div>
+      <div>
+        <label>From (city)</label>
+        <input type="text" id="arrivalFromInput" placeholder="e.g. Surabaya" autocomplete="off" />
+        <div class="suggestions" id="arrivalFromSug" style="display:none"></div>
+      </div>
+    </div>
+    <label style="margin-top:10px">
+      <input type="checkbox" id="returnSame" checked style="width:auto" />
+      Return: same mode + back to origin
+    </label>
+    <div id="returnBlock" class="arrival-grid" style="display:none">
+      <div>
+        <label>Return mode</label>
+        <select id="returnMode">
+          <option value="">(skip)</option>
+          <option value="flight">Flight</option>
+          <option value="driving">Driving</option>
+          <option value="train">Train</option>
+          <option value="bus">Bus</option>
+          <option value="ferry">Ferry</option>
+        </select>
+      </div>
+      <div>
+        <label>Return to (city)</label>
+        <input type="text" id="returnToInput" placeholder="e.g. Surabaya" autocomplete="off" />
+      </div>
+    </div>
+
+    <h2 style="margin-top:18px">What's the purpose? (multi-select, any language)</h2>
+    <div class="chips" id="purposeChips">
+      <span class="chip" data-purpose="Relaxed holiday">Relaxed holiday</span>
+      <span class="chip" data-purpose="Honeymoon">Honeymoon</span>
+      <span class="chip" data-purpose="Adventure">Adventure</span>
+      <span class="chip" data-purpose="Business">Business</span>
+      <span class="chip" data-purpose="Family trip">Family trip</span>
+      <span class="chip" data-purpose="Culture &amp; history">Culture &amp; history</span>
+    </div>
+    <div class="add-box">
+      <input type="text" id="purposeInput" placeholder="+ add custom purpose (any language) - press Enter" />
+    </div>
+
+    <h2 style="margin-top:14px">What kind of places? (multi-select, any language)</h2>
+    <div class="chips" id="placeChips">
+      <span class="chip" data-place="Beaches">Beaches</span>
+      <span class="chip" data-place="Cafés">Cafés</span>
+      <span class="chip" data-place="Temples">Temples</span>
+      <span class="chip" data-place="Nature">Nature</span>
+      <span class="chip" data-place="Shopping">Shopping</span>
+      <span class="chip" data-place="Arts &amp; museums">Arts &amp; museums</span>
+      <span class="chip" data-place="Waterfalls">Waterfalls</span>
+      <span class="chip" data-place="Nightlife">Nightlife</span>
+      <span class="chip" data-place="Hiking">Hiking</span>
+    </div>
+    <div class="add-box">
+      <input type="text" id="placeInput" placeholder="+ add custom place type (any language) - press Enter" />
+    </div>
+
+    <p class="muted" id="profileStatus"></p>
+    <div class="custom-cats" id="customCats"></div>
 
     <button id="genBtn">Generate Itinerary</button>
     <p class="muted" id="status"></p>
@@ -140,24 +222,13 @@
 <script>
 const API = "";  // same origin
 let dest = null, hotel = null, itinerary = null, destCountry = "", dragCtx = null;
-
-// ---- build sliders from the category endpoint ----
-async function loadCategories() {
-  const res = await fetch(`${API}/api/categories`);
-  const data = await res.json();
-  const box = document.getElementById("sliders");
-  data.categories.filter(c => !c.is_lodging).forEach(c => {
-    const row = document.createElement("div");
-    row.className = "slider-row";
-    row.innerHTML = `<span class="name" title="${c.label_id}">${c.label_en}</span>
-      <input type="range" min="0" max="1" step="0.05" value="0" data-key="${c.key}" />
-      <span class="val">0.0</span>`;
-    const range = row.querySelector("input");
-    const val = row.querySelector(".val");
-    range.addEventListener("input", () => val.textContent = (+range.value).toFixed(1));
-    box.appendChild(row);
-  });
-}
+let arrivalFrom = null, returnTo = null;
+// Sliders + custom categories returned by /api/profile/generate. These come
+// from the LLM (or fallback) analysing the user's chosen purpose + place
+// chips and any freeform text they typed in. The user no longer adjusts
+// sliders by hand - the model decides priorities and confidences.
+let derivedSliders = {};
+let customCategories = [];
 
 // ---- location autocomplete wiring (optional region filter) ----
 function wireAutocomplete(inputId, sugId, onPick, getRegion) {
@@ -206,25 +277,69 @@ async function generate() {
   const destName = document.getElementById("destInput").value.trim();
   if (!destName) { status.textContent = "Enter a destination first."; return; }
 
-  const sliders = {};
-  document.querySelectorAll("#sliders input[type=range]").forEach(r => {
-    if (+r.value > 0) sliders[r.dataset.key] = +r.value;
-  });
-  if (!Object.keys(sliders).length) { status.textContent = "Move at least one slider above 0."; return; }
+  // The user expresses interest via purpose / place chips + freeform text.
+  // We always re-run profile generation right before the itinerary call so
+  // the latest chips are reflected (typing a new chip then immediately
+  // hitting Generate just works).
+  const purposes = [...document.querySelectorAll("#purposeChips .chip.on")].map(c => c.dataset.purpose);
+  const places   = [...document.querySelectorAll("#placeChips .chip.on")].map(c => c.dataset.place);
+  if (!purposes.length && !places.length) {
+    status.textContent = "Pick at least one purpose or place type.";
+    return;
+  }
+
+  status.textContent = "Analyzing your interests...";
+  try {
+    const pr = await fetch(`${API}/api/profile/generate`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ purpose: purposes, places, destination: destName })
+    });
+    const pd = await pr.json();
+    if (!pr.ok) { status.textContent = "Profile error: " + (pd.error || pr.status); return; }
+    applyProfile(pd);
+  } catch (e) {
+    status.textContent = "Profile request failed: " + e.message;
+    return;
+  }
+
+  const sliders = derivedSliders;
+  if (!Object.keys(sliders).length && !customCategories.length) {
+    status.textContent = "The model could not derive any interests - try different chips.";
+    return;
+  }
 
   const transports = [...document.querySelectorAll("#transports input:checked")].map(c => c.value);
   if (!transports.length) { status.textContent = "Pick at least one transport."; return; }
+
+  const arrivalMode = document.getElementById("arrivalMode").value;
+  const arrivalFromName = document.getElementById("arrivalFromInput").value.trim();
+  const arrival = arrivalMode ? {
+    mode: arrivalMode,
+    from: arrivalFrom || { name: arrivalFromName, place_id: "" }
+  } : undefined;
+
+  let ret;
+  if (document.getElementById("returnSame").checked) {
+    ret = arrival ? { mode: arrival.mode, to: arrival.from } : undefined;
+  } else {
+    const rm = document.getElementById("returnMode").value;
+    const rname = document.getElementById("returnToInput").value.trim();
+    ret = rm ? { mode: rm, to: returnTo || { name: rname, place_id: "" } } : undefined;
+  }
 
   const body = {
     destination: dest || { name: destName, place_id: "" },
     hotel: hotel || { name: document.getElementById("hotelInput").value.trim(), place_id: "" },
     sliders,
+    custom_categories: customCategories,
     party_size: +document.getElementById("party").value,
     days: +document.getElementById("days").value,
     transports,
     start_hour: +document.getElementById("startHour").value,
     end_hour: +document.getElementById("endHour").value,
-    budget: document.getElementById("budget").value
+    budget: document.getElementById("budget").value,
+    ...(arrival ? { arrival } : {}),
+    ...(ret ? { return: ret } : {})
   };
 
   document.getElementById("genBtn").disabled = true;
@@ -349,13 +464,19 @@ function hotelStop(h) {
 
 // Add the hotel as the first and last card of each day (once). The user can then
 // drag a hotel card into the middle, remove it, or add another via search.
+// Skips days that already begin with arrival cards (day 1, when an arrival
+// mode is set) or end with return cards (last day) so we don't duplicate them.
 function addHotelBookends(data) {
   const h = data.hotel;
   if (!h || !h.lat) return;
   data.days.forEach(day => {
-    if (!day.stops.length || day.stops[0].source !== "hotel")
+    const first = day.stops[0];
+    const last = day.stops[day.stops.length - 1];
+    const startsWithArrival = first && (first.source === "arrival");
+    const endsWithReturn    = last  && (last.source  === "return");
+    if (!startsWithArrival && (!first || first.source !== "hotel"))
       day.stops.unshift(hotelStop(h));
-    if (day.stops[day.stops.length - 1].source !== "hotel")
+    if (!endsWithReturn && (!last || last.source !== "hotel"))
       day.stops.push(hotelStop(h));
   });
 }
@@ -374,15 +495,28 @@ function legMode(mode) {
             train: "TRANSIT", bus: "TRANSIT", transit: "TRANSIT" }[mode]) || "DRIVING";
 }
 
-function drawPolyline(map, a, b) {
+function drawPolyline(map, a, b, opts) {
   new google.maps.Polyline({ path: [a, b], map, geodesic: true,
-    strokeColor: "#2563eb", strokeOpacity: 0.7, strokeWeight: 3 });
+    strokeColor: (opts && opts.color) || "#2563eb",
+    strokeOpacity: (opts && opts.dashed) ? 0 : 0.7,
+    strokeWeight: 3,
+    icons: (opts && opts.dashed) ? [{
+      icon: { path: "M 0,-1 0,1", strokeOpacity: 0.9, scale: 3 },
+      offset: "0", repeat: "12px",
+    }] : undefined,
+  });
 }
 
-// Draw ONE leg following roads. Tries the chosen mode, then DRIVING, then a
-// straight line - so the route follows roads wherever Google can route it
-// (transit often isn't available in places like Bali).
+// Draw ONE leg. Flight/ferry legs are drawn as dashed great-circle lines
+// (Google's DirectionsService can't route them and would silently fall back
+// to a 10-hour driving line, which is misleading). Driving/walking/transit
+// legs follow roads via DirectionsService with a polyline fallback.
 function drawLeg(map, ds, a, b, mode) {
+  if (mode === "flight" || mode === "ferry") {
+    const color = mode === "flight" ? "#7c3aed" : "#0ea5e9";
+    drawPolyline(map, a, b, { dashed: true, color });
+    return;
+  }
   const renderer = new google.maps.DirectionsRenderer({ map, suppressMarkers: true,
     preserveViewport: true, polylineOptions: { strokeColor: "#2563eb", strokeWeight: 4 } });
   const tryMode = (m, next) => ds.route(
@@ -445,16 +579,31 @@ function gmapsDirUrl(day) {
   return url;
 }
 
-// Re-sequence arrival times from 09:00 using each stop's own duration.
-// Runs after any reorder / add / remove so the clock stays sensible.
+// Re-sequence arrival times using each stop's own duration + the backend's
+// computed travel_minutes between stops. The first stop's existing
+// arrival_time anchors the clock so day 1 keeps its early-morning depart card
+// from the backend; otherwise we fall back to the start_hour selector.
 function recomputeTimes(day) {
-  let clock = (+document.getElementById("startHour").value || 9) * 60;
-  day.stops.forEach(s => {
+  let clock;
+  const first = day.stops.find(s => s.arrival_time && /^\d\d:\d\d$/.test(s.arrival_time));
+  if (first) {
+    const [h, m] = first.arrival_time.split(":").map(Number);
+    clock = h * 60 + m;
+  } else {
+    clock = (+document.getElementById("startHour").value || 9) * 60;
+  }
+  day.stops.forEach((s, idx) => {
+    if (idx > 0) {
+      // Travel from previous stop. travel_minutes is backend-computed for the
+      // original ordering; we honor it if present, else fall back to 20 min.
+      const tm = Number.isFinite(s.travel_minutes) ? s.travel_minutes : 20;
+      clock += tm;
+    }
     const h = String(Math.floor(clock / 60)).padStart(2, "0");
     const m = String(clock % 60).padStart(2, "0");
     s.arrival_time = `${h}:${m}`;
     const dur = Number.isFinite(s.duration_minutes) ? s.duration_minutes : 60;
-    clock += dur + 30;
+    clock += dur;
   });
 }
 
@@ -473,10 +622,19 @@ function stopEl(day, s, di, si) {
   el.draggable = true;
   const isHotel = s.source === "hotel";
   if (isHotel) el.classList.add("hotel-stop");
-  const mode = s.travel_mode ? `· ${s.travel_mode}` : "";
+  // Pretty-print durations: <= 60 min keeps the "Xm" form, longer values get
+  // an h+m form so a 600-min drive reads as "10h" instead of "600 min".
+  const fmt = m => {
+    if (!Number.isFinite(m) || m <= 0) return "";
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60), mm = m % 60;
+    return mm ? `${h}h ${mm}m` : `${h}h`;
+  };
+  const travelLabel = s.travel_minutes > 0 ? `${fmt(s.travel_minutes)} ${s.travel_mode || "drive"}` : (s.travel_mode || "");
+  const visitLabel = `visit ${fmt(s.duration_minutes)}`;
   const meta = isHotel
     ? `<span class="hotel-tag">Hotel</span> Start / end point`
-    : `${s.duration_minutes} min ${s.rating ? "· ★" + s.rating : ""} ${mode}`;
+    : `${visitLabel} ${s.rating ? "· ★" + s.rating : ""} ${travelLabel ? "· " + travelLabel : ""}`;
   const nameHtml = isHotel
     ? `<div class="nm">${s.name}</div>`
     : `<div class="nm" contenteditable="true">${s.name}</div>
@@ -534,9 +692,92 @@ function populateHours() {
 
 wireAutocomplete("destInput", "destSug", p => { dest = p; fetchDestCountry(p.name); });
 wireAutocomplete("hotelInput", "hotelSug", p => hotel = p, () => destCountry);
+wireAutocomplete("arrivalFromInput", "arrivalFromSug", p => arrivalFrom = p);
+
+// --- Purpose chips: multi-select. ---
+document.getElementById("purposeChips").addEventListener("click", e => {
+  const chip = e.target.closest(".chip");
+  if (chip) chip.classList.toggle("on");
+});
+
+// --- Place chips: multi-select. ---
+document.getElementById("placeChips").addEventListener("click", e => {
+  const chip = e.target.closest(".chip");
+  if (chip) chip.classList.toggle("on");
+});
+
+// --- Return-same toggle ---
+document.getElementById("returnSame").addEventListener("change", e => {
+  document.getElementById("returnBlock").style.display = e.target.checked ? "none" : "grid";
+});
+
+// --- Apply a profile {sliders, custom_categories} to internal state ---
+// The slider grid is gone, so we just stash the values for use during
+// generate() and render the custom categories as informative chips.
+function applyProfile(profile) {
+  derivedSliders = profile.sliders || {};
+  customCategories = (profile.custom_categories || []).map(c => ({
+    key: c.key,
+    label_en: c.label_en || c.key,
+    search_terms: c.search_terms || [],
+    places_types: c.places_types || [],
+    confidence: typeof c.confidence === "number" ? c.confidence : 0.75
+  }));
+  const box = document.getElementById("customCats");
+  box.innerHTML = "";
+  // Render derived sliders (predetermined categories) as small tags so the
+  // user can see what the model decided to weight, without exposing knobs.
+  Object.entries(derivedSliders)
+    .sort((a, b) => b[1] - a[1])
+    .forEach(([key, val]) => {
+      const tag = document.createElement("span");
+      tag.className = "custom-cat";
+      tag.style.background = "#e0f2fe";
+      tag.style.color = "#075985";
+      tag.style.borderColor = "#bae6fd";
+      tag.textContent = `${key} (${(+val).toFixed(2)})`;
+      box.appendChild(tag);
+    });
+  customCategories.forEach(cc => {
+    const tag = document.createElement("span");
+    tag.className = "custom-cat";
+    tag.textContent = `+ ${cc.label_en} (${cc.confidence.toFixed(2)})`;
+    tag.title = `search: ${cc.search_terms.join(", ")}\ntypes: ${cc.places_types.join(", ")}`;
+    box.appendChild(tag);
+  });
+  const ps = document.getElementById("profileStatus");
+  ps.textContent = `Model picked ${Object.keys(derivedSliders).length} categories + ` +
+                   `${customCategories.length} custom searches.`;
+}
+
+// --- Freeform chip-adders: type any purpose/place in any language ---
+function wireFreeformChips(inputId, chipsId, datasetKey) {
+  const input = document.getElementById(inputId);
+  const chips = document.getElementById(chipsId);
+  input.addEventListener("keydown", e => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text) return;
+    // Avoid duplicates (case-insensitive).
+    const existing = [...chips.querySelectorAll(".chip")].some(
+      c => (c.dataset[datasetKey] || "").toLowerCase() === text.toLowerCase()
+    );
+    if (!existing) {
+      const chip = document.createElement("span");
+      chip.className = "chip on";          // auto-select the newly-added chip
+      chip.dataset[datasetKey] = text;
+      chip.textContent = text;
+      chips.appendChild(chip);
+    }
+    input.value = "";
+  });
+}
+wireFreeformChips("purposeInput", "purposeChips", "purpose");
+wireFreeformChips("placeInput",   "placeChips",   "place");
+
 document.getElementById("genBtn").onclick = generate;
 populateHours();
-loadCategories();
 </script>
 <script async
   src="https://maps.googleapis.com/maps/api/js?key={{ maps_key }}&callback=initMaps"></script>

@@ -15,6 +15,7 @@ from flask import Blueprint, jsonify, request
 from app.models.schemas import GenerateItineraryRequest, ValidationError
 from app.models.travel_profile import CATEGORIES
 from app.services.itinerary_service import ItineraryService
+from app.services.llm_service import LLMService
 from app.utils.logger import get_logger
 
 log = get_logger(__name__)
@@ -22,6 +23,7 @@ log = get_logger(__name__)
 itinerary_bp = Blueprint("itinerary", __name__, url_prefix="/api")
 
 _service = ItineraryService()
+_llm = LLMService()
 
 
 @itinerary_bp.get("/categories")
@@ -38,6 +40,47 @@ def list_categories():
             for c in CATEGORIES
         ]
     })
+
+
+@itinerary_bp.post("/profile/generate")
+def generate_profile():
+    """
+    Build a Wala Wili user profile from the designer's "Choose purpose" and
+    "Choose place" screens. Returns sliders for the predetermined categories
+    PLUS any custom categories needed for unmapped chips (e.g. "Beaches",
+    "Temples", "Waterfalls") - the same shape `/api/itinerary/generate`
+    accepts via its `sliders` and `custom_categories` fields.
+
+    Body:
+      { "purpose": "Honeymoon",
+        "places":  ["Beaches", "Cafes", "Temples"],
+        "destination": "Bali" }
+    """
+    log.info("POST /api/profile/generate")
+    try:
+        body = request.get_json(force=True, silent=False) or {}
+    except Exception:  # noqa: BLE001
+        return jsonify({"error": "Body must be valid JSON."}), 400
+    # `purpose` may arrive as a string (legacy single-select) or a list (the
+    # designer's screen is multi-select). Normalise to a list for the LLM.
+    raw_purpose = body.get("purpose") or []
+    if isinstance(raw_purpose, str):
+        purposes = [raw_purpose.strip()] if raw_purpose.strip() else []
+    elif isinstance(raw_purpose, list):
+        purposes = [str(p).strip() for p in raw_purpose if str(p).strip()]
+    else:
+        return jsonify({"error": "purpose must be a string or list of strings."}), 422
+    places = body.get("places") or []
+    if not isinstance(places, list):
+        return jsonify({"error": "places must be a list of strings."}), 422
+    destination = str(body.get("destination") or "").strip()
+    try:
+        result = _llm.generate_profile(purpose=purposes, places=places, destination=destination)
+    except Exception as exc:  # noqa: BLE001
+        log.error("Profile generation crashed: %s", exc, exc_info=True)
+        return jsonify({"error": "Internal error generating profile.",
+                        "detail": str(exc)}), 500
+    return jsonify(result), 200
 
 
 @itinerary_bp.post("/itinerary/generate")

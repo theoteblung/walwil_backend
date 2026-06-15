@@ -134,6 +134,76 @@ class Config:
         return self.get_bool("itinerary", "allow_fallback", True)
 
     @property
+    def max_day_radius_km(self) -> float:
+        """
+        Max distance (km) from a day's cluster centroid that a backfill or
+        swap-in candidate may sit. Prevents 'west Bali -> east Bali' jumps
+        when the destination viewport is large.
+        """
+        return self.get_float("itinerary", "max_day_radius_km", 15.0)
+
+    @property
+    def hotel_checkin_hour(self) -> int:
+        """Earliest local hour the hotel check-in card may land on day 1."""
+        return self.get_int("itinerary", "hotel_checkin_hour", 14)
+
+    @property
+    def hotel_checkout_hour(self) -> int:
+        """Latest local hour the hotel check-out card may land on the last day."""
+        return self.get_int("itinerary", "hotel_checkout_hour", 11)
+
+    @property
+    def lunch_hour(self) -> int:
+        """Anchor minute-of-day for lunch (e.g. 12 -> aim for ~12:30)."""
+        return self.get_int("itinerary", "lunch_hour", 12)
+
+    @property
+    def dinner_hour(self) -> int:
+        """Anchor minute-of-day for dinner (e.g. 18 -> aim for ~18:00)."""
+        return self.get_int("itinerary", "dinner_hour", 18)
+
+    @property
+    def road_factor(self) -> float:
+        """
+        Multiplier from straight-line haversine km to actual road km. ~1.3 is
+        typical for arterial-dense cities; bump to 1.5+ for mountainous areas.
+        """
+        return self.get_float("itinerary", "road_factor", 1.3)
+
+    @property
+    def mainland_link_km(self) -> float:
+        """
+        Candidates whose haversine distance from the hotel/destination anchor
+        is <= this many km are kept automatically (assumed drivable on the
+        same landmass). Anything beyond this distance gets a Routes API
+        verification step before being kept.
+        """
+        return self.get_float("itinerary", "mainland_link_km", 18.0)
+
+    @property
+    def accessibility_far_km(self) -> float:
+        """
+        Anything beyond this haversine distance from the anchor is dropped
+        unconditionally - too far for a sensible day-trip even when drivable.
+        """
+        return self.get_float("itinerary", "accessibility_far_km", 80.0)
+
+    @property
+    def route_enrich_trigger_km(self) -> float:
+        """
+        When a day's cluster centroid sits this many km or more from the
+        anchor, route enrichment kicks in and discovers food + attractions
+        along the corridor so the user has a productive day instead of just
+        a long drive bracketed by hotel cards.
+        """
+        return self.get_float("itinerary", "route_enrich_trigger_km", 30.0)
+
+    @property
+    def route_enrich_corridor_km(self) -> float:
+        """Search radius (km) around each sampled corridor point."""
+        return self.get_float("itinerary", "route_enrich_corridor_km", 6.0)
+
+    @property
     def host(self) -> str:
         return self._get("server", "host", "0.0.0.0")
 

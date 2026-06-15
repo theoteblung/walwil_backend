@@ -131,6 +131,22 @@ class TravelProfile:
     destination_place_id: str = ""
     hotel_name: str = ""
     hotel_place_id: str = ""
+    # --- Arrival / departure logistics ------------------------------------
+    # How the user arrives at the destination (and departs). The pipeline
+    # injects matching cards on day 1 (and the last day) so a Bali trip from
+    # Surabaya by driving picks up a ferry leg, while one by flight starts at
+    # the airport. Empty string = the user did not specify, so no arrival
+    # cards are added.
+    arrival_mode: str = ""              # "flight" | "driving" | "train" | "bus" | "ferry"
+    arrival_from: str = ""              # free-text origin (city/place)
+    arrival_from_place_id: str = ""
+    return_mode: str = ""               # defaults to arrival_mode at request parsing
+    return_to: str = ""                 # defaults to arrival_from at request parsing
+    # Optional ad-hoc categories beyond the 22 predetermined ones, produced
+    # by the LLM profile generator from the user's purpose + place choices.
+    # Each item: {key, label_en, search_terms: [str], places_types: [str],
+    # confidence: float}. Treated like a wanted category during discovery.
+    custom_categories: List[Dict] = field(default_factory=list)
 
     def wanted_categories(self, threshold: float) -> List[Category]:
         """Non-lodging categories above the slider threshold, highest first."""
