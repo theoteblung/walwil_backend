@@ -87,6 +87,15 @@
   .hotel-add-btn:hover { background:#dcfce7; }
   pre { background:#0b1020; color:#9ece6a; padding:12px; border-radius:8px; overflow:auto;
         font-size:12px; max-height:240px; }
+  .search-row { padding:8px; border:1px solid var(--line); border-radius:8px; margin-bottom:6px;
+                font-size:13px; display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center;
+                background:#fafbfc; }
+  .search-row .search-q { font-weight:600; flex:1; min-width:60%; }
+  .search-row .search-type { font-family:ui-monospace, monospace; font-size:11px; color:var(--muted);
+                              background:#fff; border:1px solid var(--line); padding:1px 6px; border-radius:4px; }
+  .search-row .search-count { font-size:12px; color:var(--accent); font-weight:600; }
+  .search-row .search-names { flex:0 0 100%; font-size:12px; color:var(--muted); margin-top:2px;
+                               white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 </style>
 </head>
 <body>
@@ -212,6 +221,10 @@
   <!-- RIGHT: output -->
   <div>
     <div id="output"></div>
+    <div class="panel" id="searchPanel" style="display:none">
+      <h2>Google Maps queries (validation)</h2>
+      <div id="searchLog"></div>
+    </div>
     <div class="panel" id="debugPanel" style="display:none">
       <h2>Debug report</h2>
       <pre id="debug"></pre>
@@ -271,43 +284,18 @@ async function fetchDestCountry(name) {
   } catch (e) { destCountry = ""; }
 }
 
-// ---- collect inputs + call generate ----
+// ---- collect inputs + stream generate ----
 async function generate() {
   const status = document.getElementById("status");
   const destName = document.getElementById("destInput").value.trim();
   if (!destName) { status.textContent = "Enter a destination first."; return; }
 
-  // The user expresses interest via purpose / place chips + freeform text.
-  // We always re-run profile generation right before the itinerary call so
-  // the latest chips are reflected (typing a new chip then immediately
-  // hitting Generate just works).
   const purposes = [...document.querySelectorAll("#purposeChips .chip.on")].map(c => c.dataset.purpose);
   const places   = [...document.querySelectorAll("#placeChips .chip.on")].map(c => c.dataset.place);
   if (!purposes.length && !places.length) {
     status.textContent = "Pick at least one purpose or place type.";
     return;
   }
-
-  status.textContent = "Analyzing your interests...";
-  try {
-    const pr = await fetch(`${API}/api/profile/generate`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ purpose: purposes, places, destination: destName })
-    });
-    const pd = await pr.json();
-    if (!pr.ok) { status.textContent = "Profile error: " + (pd.error || pr.status); return; }
-    applyProfile(pd);
-  } catch (e) {
-    status.textContent = "Profile request failed: " + e.message;
-    return;
-  }
-
-  const sliders = derivedSliders;
-  if (!Object.keys(sliders).length && !customCategories.length) {
-    status.textContent = "The model could not derive any interests - try different chips.";
-    return;
-  }
-
   const transports = [...document.querySelectorAll("#transports input:checked")].map(c => c.value);
   if (!transports.length) { status.textContent = "Pick at least one transport."; return; }
 
@@ -317,7 +305,6 @@ async function generate() {
     mode: arrivalMode,
     from: arrivalFrom || { name: arrivalFromName, place_id: "" }
   } : undefined;
-
   let ret;
   if (document.getElementById("returnSame").checked) {
     ret = arrival ? { mode: arrival.mode, to: arrival.from } : undefined;
@@ -327,11 +314,13 @@ async function generate() {
     ret = rm ? { mode: rm, to: returnTo || { name: rname, place_id: "" } } : undefined;
   }
 
+  // One body, one fetch. The server derives the profile internally and
+  // streams progress back as Server-Sent Events.
   const body = {
+    purpose: purposes,
+    places,
     destination: dest || { name: destName, place_id: "" },
     hotel: hotel || { name: document.getElementById("hotelInput").value.trim(), place_id: "" },
-    sliders,
-    custom_categories: customCategories,
     party_size: +document.getElementById("party").value,
     days: +document.getElementById("days").value,
     transports,
@@ -343,23 +332,115 @@ async function generate() {
   };
 
   document.getElementById("genBtn").disabled = true;
-  status.textContent = "Generating...";
+  status.textContent = "Connecting...";
+  // Reset the search-log panel for this run.
+  const searchPanel = document.getElementById("searchLog");
+  if (searchPanel) searchPanel.innerHTML = "";
+
   try {
-    const res = await fetch(`${API}/api/itinerary/generate`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body)
-    });
-    const data = await res.json();
-    if (!res.ok) { status.textContent = "Error: " + (data.error || res.status); return; }
-    itinerary = data;
-    status.textContent = `Done (provider: ${data.provider_used}).`;
-    addHotelBookends(data);
-    renderItinerary(data);
+    await streamPlan(body, (event, data) => handleStreamEvent(event, data, status));
   } catch (e) {
     status.textContent = "Request failed: " + e.message;
   } finally {
     document.getElementById("genBtn").disabled = false;
   }
+}
+
+// Parse an SSE response body line-by-line. Each event is "event: NAME\n
+// data: JSON\n\n" - we accumulate bytes until we see a blank-line separator,
+// then dispatch. Works in browsers and is identical to what URLSession /
+// OkHttp will see on iOS / Android.
+async function streamPlan(body, onEvent) {
+  const res = await fetch(`${API}/api/itinerary/plan/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
+    body: JSON.stringify(body)
+  });
+  if (!res.ok && res.status !== 200) {
+    // Server returned an error before the stream started.
+    const err = await res.text();
+    throw new Error(`HTTP ${res.status}: ${err.slice(0, 200)}`);
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let sep;
+    while ((sep = buf.indexOf("\n\n")) !== -1) {
+      const chunk = buf.slice(0, sep);
+      buf = buf.slice(sep + 2);
+      if (chunk.startsWith(":")) continue;             // SSE comment / heartbeat
+      let eventName = "message", data = "";
+      for (const line of chunk.split("\n")) {
+        if (line.startsWith("event: ")) eventName = line.slice(7).trim();
+        else if (line.startsWith("data: ")) data += (data ? "\n" : "") + line.slice(6);
+      }
+      try {
+        onEvent(eventName, data ? JSON.parse(data) : null);
+      } catch (e) {
+        console.warn("SSE parse error", e, chunk);
+      }
+    }
+  }
+}
+
+function handleStreamEvent(event, data, statusEl) {
+  if (event === "hello") {
+    statusEl.textContent = "Connected. Analyzing your interests...";
+    return;
+  }
+  if (event === "stage") {
+    statusEl.textContent = `Step: ${data.stage}`;
+    return;
+  }
+  if (event === "profile") {
+    applyProfile(data);
+    statusEl.textContent = "Profile derived. Discovering places...";
+    return;
+  }
+  if (event === "result") {
+    itinerary = data.itinerary;
+    statusEl.textContent = `Done (provider: ${itinerary.provider_used}). ` +
+                             `${data.search_queries.length} Google Maps queries.`;
+    renderSearchLog(data.search_queries);
+    addHotelBookends(itinerary);
+    renderItinerary(itinerary);
+    return;
+  }
+  if (event === "error") {
+    statusEl.textContent = "Error: " + (data.error || "unknown");
+    return;
+  }
+}
+
+function renderSearchLog(queries) {
+  const panel = document.getElementById("searchLog");
+  const wrap  = document.getElementById("searchPanel");
+  if (!panel) return;
+  panel.innerHTML = "";
+  if (wrap) wrap.style.display = "block";
+  if (!queries || !queries.length) {
+    panel.textContent = "(no Google Maps queries recorded)";
+    return;
+  }
+  queries.forEach((q, i) => {
+    const row = document.createElement("div");
+    row.className = "search-row";
+    const previewNames = (q.result_names || []).slice(0, 3).join(", ");
+    row.innerHTML =
+      `<span class="search-q">${i + 1}. ${escapeHtml(q.query)}</span>` +
+      (q.included_type ? `<span class="search-type">type=${escapeHtml(q.included_type)}</span>` : "") +
+      `<span class="search-count">${q.result_count} hits</span>` +
+      (previewNames ? `<div class="search-names" title="first 3 results">${escapeHtml(previewNames)}</div>` : "");
+    panel.appendChild(row);
+  });
+}
+
+function escapeHtml(s) {
+  return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
 // ---- render editable day cards ----

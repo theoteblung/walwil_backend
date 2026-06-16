@@ -17,12 +17,35 @@ Every method logs a debug report and raises GoogleMapsError on failure so the
 caller can decide whether to fall back.
 """
 
+import threading
 from typing import Any, Dict, List, Optional
 
 import requests
 
 from app.config import config
 from app.utils.logger import get_logger
+
+# Thread-local store of every text_search call made during the current request.
+# Endpoints that want a search audit call `begin_search_log()` at the start of
+# the request and `consume_search_log()` to drain the entries. Thread-local so
+# concurrent Flask requests don't trample each other's logs.
+_search_log = threading.local()
+
+
+def begin_search_log() -> None:
+    _search_log.entries = []
+
+
+def consume_search_log() -> List[Dict[str, Any]]:
+    entries = getattr(_search_log, "entries", None) or []
+    _search_log.entries = []
+    return entries
+
+
+def _append_search_log(entry: Dict[str, Any]) -> None:
+    entries = getattr(_search_log, "entries", None)
+    if entries is not None:
+        entries.append(entry)
 
 log = get_logger(__name__)
 
@@ -195,6 +218,13 @@ class GoogleMapsService:
                 "address": p.get("formattedAddress", ""),
             })
         log.info("text_search(%r) -> %d places", query, len(out))
+        _append_search_log({
+            "query": query,
+            "included_type": included_type,
+            "max_results": max_results,
+            "result_count": len(out),
+            "result_names": [p["name"] for p in out],
+        })
         return out
 
     # ------------------------------------------------------------------ #

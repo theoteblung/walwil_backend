@@ -42,13 +42,23 @@ class ItineraryService:
     # ================================================================== #
     # PUBLIC ENTRY POINT
     # ================================================================== #
-    def generate(self, req: GenerateItineraryRequest) -> ItineraryResponse:
+    def generate(self, req: GenerateItineraryRequest, on_stage=None) -> ItineraryResponse:
+        """
+        Run the full pipeline. If `on_stage` is provided, it is called as
+        on_stage(name, **info) at every milestone so a streaming caller can
+        forward progress events to the client without polling.
+        """
         profile = req.profile
         debug: Dict[str, Any] = {"stages": []}
 
         def stage(name: str, **info):
             debug["stages"].append({"stage": name, **info})
             log.info("STAGE %s | %s", name, info)
+            if on_stage is not None:
+                try:
+                    on_stage(name, **info)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("on_stage callback raised: %s", exc)
 
         # --- 1. Geocode destination ---
         geo = self.maps.geocode(profile.destination)
