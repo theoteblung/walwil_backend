@@ -34,6 +34,10 @@ from app.utils.logger import get_logger
 log = get_logger(__name__)
 
 
+class CancelledError(Exception):
+    """Raised when the caller's cancel_check() returns True between days."""
+
+
 class ItineraryService:
     def __init__(self, maps: GoogleMapsService = None, llm: LLMService = None):
         self.maps = maps or GoogleMapsService()
@@ -42,11 +46,24 @@ class ItineraryService:
     # ================================================================== #
     # PUBLIC ENTRY POINT
     # ================================================================== #
-    def generate(self, req: GenerateItineraryRequest, on_stage=None) -> ItineraryResponse:
+    def generate(self, req: GenerateItineraryRequest, on_stage=None,
+                 use_llm_for_days: bool = True,
+                 on_day_complete=None, cancel_check=None) -> ItineraryResponse:
         """
-        Run the full pipeline. If `on_stage` is provided, it is called as
-        on_stage(name, **info) at every milestone so a streaming caller can
-        forward progress events to the client without polling.
+        Run the full pipeline.
+          * `on_stage(name, **info)` - called at every pipeline milestone so a
+            streaming caller can forward progress to the client without polling.
+          * `on_day_complete(day_plan)` - called as soon as each day finishes
+            (with arrival/return cards already applied where relevant). The
+            streaming caller emits a `day` SSE event from this so the client
+            can render day 1 while day 2 is still being computed.
+          * `cancel_check()` - returns True to abort generation between days.
+            Set by the controller when the client disconnects (browser
+            AbortController / mobile URLSessionTask.cancel). When True is
+            returned, generate() raises CancelledError; already-emitted days
+            stay valid on the client side.
+          * `use_llm_for_days=False` forces the deterministic rules-based
+            scheduler for every day, even when the LLM is otherwise reachable.
         """
         profile = req.profile
         debug: Dict[str, Any] = {"stages": []}
@@ -173,7 +190,11 @@ class ItineraryService:
         last_day_end_cap = config.hotel_checkout_hour * 60 if return_mode else profile.end_hour * 60
 
         # --- 7. Build each day (LLM or fallback) with per-day clock overrides ---
-        provider_used = self.llm.provider if self.llm.available() else "fallback"
+        provider_used = (
+            self.llm.provider
+            if (use_llm_for_days and self.llm.available())
+            else "fallback"
+        )
         context = {
             "destination": geo["name"],
             "party_size": profile.party_size,
@@ -187,6 +208,12 @@ class ItineraryService:
         days: List[DayPlan] = []
         last_idx = profile.days
         for i, bucket in enumerate(buckets[: profile.days], start=1):
+            # Cooperative cancellation: bail out cleanly between days when
+            # the caller's cancel_check fires. Already-emitted days remain
+            # valid on the client side.
+            if cancel_check is not None and cancel_check():
+                raise CancelledError(f"Cancelled before day {i}")
+
             s_min = day1_start_min if i == 1 else profile.start_hour * 60
             e_min = last_day_end_cap if i == last_idx else profile.end_hour * 60
             # Tiny safety: keep at least an hour of window even if travel eats it.
@@ -196,29 +223,42 @@ class ItineraryService:
                 i, bucket, context, anchor, profile, provider_used, stage,
                 start_min=s_min, end_min=e_min,
             )
-            days.append(day)
 
-        # --- 8. Prepend arrival cards to day 1, append return cards to last day ---
-        if days and arrival_cards:
-            days[0].stops = list(arrival_cards) + list(days[0].stops)
-            if not days[0].summary or days[0].summary.startswith("Auto"):
-                days[0].summary = (f"Travel from {profile.arrival_from or 'origin'} to "
+            # Apply arrival/return cards on the same day they belong to BEFORE
+            # emitting it, so what the client renders is the final shape - no
+            # need to re-render later when "the rest arrives".
+            if i == 1 and arrival_cards:
+                day.stops = list(arrival_cards) + list(day.stops)
+                if not day.summary or day.summary.startswith("Auto"):
+                    day.summary = (f"Travel from {profile.arrival_from or 'origin'} to "
                                     f"{geo.get('name','your destination')}, then settle in.")
-        if days and return_cards_pre:
-            last = days[-1]
-            tail = last.stops[-1] if last.stops else None
-            # Anchor the FIRST return card (hotel check-out) to the configured
-            # check-out hour. If the last POI somehow ran past that, bump to
-            # after the POI so the schedule stays monotonic.
-            anchor_min = config.hotel_checkout_hour * 60
-            if tail:
-                tail_end = self._minutes_of(tail.arrival_time) + tail.duration_minutes + 15
-                anchor_min = max(anchor_min, tail_end)
-            for s in return_cards_pre:
-                s.arrival_time = self._format_clock(self._minutes_of(s.arrival_time) + anchor_min)
-            last.stops.extend(return_cards_pre)
-            stage("return", mode=return_mode, starts=return_cards_pre[0].arrival_time,
-                  cards=[s.name for s in return_cards_pre])
+            if i == last_idx and return_cards_pre:
+                tail = day.stops[-1] if day.stops else None
+                # Anchor the FIRST return card (hotel check-out) to the
+                # configured check-out hour. If the last POI somehow ran past
+                # that, bump to after the POI so the schedule stays monotonic.
+                anchor_min = config.hotel_checkout_hour * 60
+                if tail:
+                    tail_end = self._minutes_of(tail.arrival_time) + tail.duration_minutes + 15
+                    anchor_min = max(anchor_min, tail_end)
+                # Build a fresh copy of the return cards with offset arrival
+                # times - we mutate in place below but only once per request.
+                shifted: List[POIStop] = []
+                for s in return_cards_pre:
+                    s.arrival_time = self._format_clock(self._minutes_of(s.arrival_time) + anchor_min)
+                    shifted.append(s)
+                day.stops.extend(shifted)
+                stage("return", mode=return_mode,
+                      starts=shifted[0].arrival_time if shifted else "",
+                      cards=[s.name for s in shifted])
+
+            days.append(day)
+            stage(f"day_{i}_ready", day_number=i, stop_count=len(day.stops))
+            if on_day_complete is not None:
+                try:
+                    on_day_complete(day)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("on_day_complete callback raised: %s", exc)
 
         stage("done", day_count=len(days), provider=provider_used)
         return ItineraryResponse(
@@ -1108,8 +1148,11 @@ class ItineraryService:
 
     def _build_day(self, day_no, bucket, context, anchor, profile, provider_used, stage,
                     start_min: Optional[int] = None, end_min: Optional[int] = None) -> DayPlan:
-        """Try the LLM; on any problem, fall back to a deterministic plan."""
-        ordered = nearest_neighbour_order(bucket, anchor)
+        """Try the LLM; on any problem, fall back to a deterministic plan.
+        The bucket is pre-ordered by 2-opt so the candidates handed to the
+        LLM carry an `order_hint` that already reflects the optimal road
+        sequence - the prompt then tells the model to preserve it."""
+        ordered = self._two_opt(bucket, anchor)
         if provider_used != "fallback":
             try:
                 plan = self.llm.generate_day_plan(day_no, context, ordered)
@@ -1153,74 +1196,116 @@ class ItineraryService:
         speed = self._INTRACITY_SPEED_KMH.get(mode, 25.0)
         return max(5, int(round((road_km / speed) * 60 + self._LEG_OVERHEAD_MIN)))
 
-    # Food categories considered for the lunch/dinner guarantees.
-    _MEAL_CATEGORIES = {"food_and_drink", "sit_down_dining", "cafes", "fast_food"}
+    # Categories treated as DEDICATED meal candidates (lunch + dinner). Cafes
+    # are deliberately NOT here - they're snack/coffee POIs that the user
+    # often picks as sightseeing interests, and pulling them out of the main
+    # route as "food" displaces real restaurants from the meal pool.
+    _MEAL_CATEGORIES = {"food_and_drink", "sit_down_dining", "fast_food"}
 
-    def _pick_meals(self, places: List[Dict], already_selected: List[Dict]) -> Dict[str, Optional[Dict]]:
+    # ------------------------------------------------------------------ #
+    # 2-opt TSP for the day's route.
+    # ------------------------------------------------------------------ #
+    # The previous "NN order + sort by period" approach destroyed any
+    # geographic continuity: a morning POI in the north and an afternoon POI
+    # in the south got scheduled adjacent to each other because they fell in
+    # different periods, producing zigzag routes. 2-opt minimises the actual
+    # round-trip distance from the anchor and back, which guarantees a
+    # single-direction tour. Period preferences are then enforced as soft
+    # constraints (PERIOD_EARLIEST_HOUR) while walking the optimised route.
+    # ------------------------------------------------------------------ #
+
+    def _two_opt(self, route: List[Dict], anchor: Dict, max_iters: int = 80) -> List[Dict]:
         """
-        Choose one lunch candidate and one dinner candidate from `places`.
-        Prefer items already in `already_selected` so we don't shrink the day.
-        Returns {'lunch': ..., 'dinner': ...} with either Dict or None.
+        Classical 2-opt on a small route (<=10 stops). Treats the tour as a
+        closed loop (anchor -> route -> anchor) so the optimisation accounts
+        for the return leg too. Reverses route slices while it improves the
+        total tour distance, with an iteration cap for safety.
         """
-        food = [p for p in places if p.get("category_key") in self._MEAL_CATEGORIES]
-        # Highest-rated/highest-score first.
-        food.sort(key=lambda p: p.get("score", 0.0), reverse=True)
-        sel_ids = {p["place_id"] for p in already_selected}
-        # Split: cafes/fast_food are great for lunch, sit-down for dinner.
-        prefer_dinner = lambda p: p.get("category_key") in ("sit_down_dining", "food_and_drink")
-        prefer_lunch  = lambda p: p.get("category_key") in ("cafes", "fast_food",
-                                                              "food_and_drink",
-                                                              "sit_down_dining")
-        lunch = next((p for p in food if prefer_lunch(p)), None)
-        dinner = next((p for p in food if prefer_dinner(p) and p is not lunch), None)
-        if dinner is None and len(food) > 1:
-            dinner = next((p for p in food if p is not lunch), None)
-        # Boost preference for already-selected items so we don't bloat the day.
-        for k in ("lunch", "dinner"):
-            pass  # nothing else to do; chosen above
-        return {"lunch": lunch, "dinner": dinner}
+        if len(route) < 3:
+            return list(route)
+
+        def tour_distance(rt: List[Dict]) -> float:
+            d = haversine_km(anchor, rt[0])
+            for a, b in zip(rt, rt[1:]):
+                d += haversine_km(a, b)
+            d += haversine_km(rt[-1], anchor)
+            return d
+
+        best = list(route)
+        best_d = tour_distance(best)
+        for _ in range(max_iters):
+            improved = False
+            for i in range(len(best) - 1):
+                for j in range(i + 1, len(best)):
+                    if j - i == 1 and i == 0 and j == len(best) - 1:
+                        continue  # full reverse - identical tour
+                    candidate = best[:i] + best[i:j + 1][::-1] + best[j + 1:]
+                    d = tour_distance(candidate)
+                    if d < best_d - 0.01:
+                        best, best_d = candidate, d
+                        improved = True
+            if not improved:
+                break
+        return best
 
     def _assign_schedule(self, places: List[Dict], anchor: Dict, profile: TravelProfile,
                           start_min: Optional[int] = None, end_min: Optional[int] = None) -> List[POIStop]:
         """
         Turn a day's places into timed stops within the user's HOUR RANGE:
-          * SELECT stops by score (priority) with light per-category diversity;
-          * GUARANTEE one lunch (config.lunch_hour) and one dinner
-            (config.dinner_hour) by pinning a food candidate at each window
-            if the natural schedule would otherwise miss them;
-          * ORDER by preferred period of day (morning -> evening);
-          * within a period keep nearest-neighbour order;
-          * advance the clock by the REAL per-leg travel time computed from
-            haversine distance + mode speed + road factor (no more fixed
-            30-min buffer between every stop);
-          * DURATION comes from the category (or curated avg_visit_duration);
-          * each leg's TRANSPORT is chosen from the user's selected modes.
+
+          1. SELECT stops by score with light per-category diversity.
+          2. ROUTE: 2-opt the non-food stops starting from the anchor so the
+             day follows a single geographic direction (no west->east->west).
+          3. WALK the route forward in time. At each step, if the clock has
+             reached the lunch (config.lunch_hour:30) or dinner
+             (config.dinner_hour:00) anchor and we have not yet eaten, pick
+             the food candidate GEOGRAPHICALLY CLOSEST to the current
+             position - keeping meals on-route rather than dragging the
+             schedule to a pre-picked food place.
+          4. PERIOD preferences: each stop's clock is bumped to its category's
+             PERIOD_EARLIEST_HOUR (so nightlife never lands at 11:00) but the
+             route order is never re-sorted by period.
+          5. DURATION + per-leg travel are computed exactly as before
+             (category default duration; haversine x road_factor / mode speed
+             for travel; transport mode chosen per-leg by distance).
         """
         n = self._slots_for_window(profile)
         selected = self._select_diverse(places, n)
-        meals = self._pick_meals(places, selected)
-        lunch_pick, dinner_pick = meals["lunch"], meals["dinner"]
 
-        # Strip meal picks out of the "main" pool so we don't schedule them
-        # twice (we'll re-insert them at the right times below).
-        meal_ids = {p["place_id"] for p in (lunch_pick, dinner_pick) if p}
-        main_pool = [p for p in selected if p["place_id"] not in meal_ids]
+        # Split: route is built over non-food stops; food is inserted on the
+        # fly at meal times based on proximity, so the route never detours
+        # to a pre-picked restaurant.
+        food_pool: List[Dict] = [p for p in selected if p.get("category_key") in self._MEAL_CATEGORIES]
+        main_pool: List[Dict] = [p for p in selected if p.get("category_key") not in self._MEAL_CATEGORIES]
 
-        nn = nearest_neighbour_order(main_pool, anchor)
-        nn.sort(key=lambda p: period_for(p.get("category_key", "")))
+        # If `selected` didn't include enough food (the diversity cap can
+        # squeeze food out on a sights-heavy day), pull the highest-scored
+        # food from the wider `places` pool as a fallback meal candidate.
+        if len(food_pool) < 2:
+            picked_ids = {p["place_id"] for p in food_pool}
+            extras = sorted(
+                [p for p in places
+                 if p.get("category_key") in self._MEAL_CATEGORIES
+                 and p["place_id"] not in picked_ids],
+                key=lambda p: p.get("score", 0.0), reverse=True,
+            )
+            food_pool.extend(extras[: 2 - len(food_pool)])
+
+        # 2-opt geographic route. NO period sort - that was the zigzag bug.
+        route = self._two_opt(main_pool, anchor)
 
         start = profile.start_hour * 60 if start_min is None else start_min
-        end = profile.end_hour * 60 if end_min is None else end_min
+        end   = profile.end_hour   * 60 if end_min   is None else end_min
         modes = profile.transports or [profile.transport or "driving"]
 
         LUNCH_ANCHOR  = config.lunch_hour  * 60 + 30   # 12:30 by default
         DINNER_ANCHOR = config.dinner_hour * 60        # 18:00 by default
-        LUNCH_WINDOW  = (12 * 60, 14 * 60)
-        DINNER_WINDOW = (17 * 60, 19 * 60)
 
         stops: List[POIStop] = []
+        state = {"clock": start, "prev": anchor,
+                 "lunch_done": False, "dinner_done": False}
 
-        def _make_stop(c: Dict, mode: str, leg_min: int, arrival_min: int) -> POIStop:
+        def make_stop(c: Dict, mode: str, leg_min: int, arrival_min: int) -> POIStop:
             cat = c.get("category_key", "")
             dur = duration_for(cat, int(c.get("avg_visit_duration") or 0))
             return POIStop(
@@ -1233,63 +1318,83 @@ class ItineraryService:
                 travel_mode=mode, travel_minutes=leg_min, source="generated",
             )
 
-        def _push(stop: POIStop) -> None:
-            stops.append(stop)
-
-        def _try_schedule(c: Dict, clock: int, prev: Dict, target_min: Optional[int] = None
-                          ) -> tuple:
-            """Return (success, new_clock, new_prev) after attempting `c`."""
+        def schedule_one(c: Dict, target_min: Optional[int] = None) -> bool:
+            """Place `c` on the schedule at >= target_min and >= its period
+            earliest. Returns True if it fit, False if the day's full."""
             cat = c.get("category_key", "")
             period = period_for(cat)
             earliest = min(PERIOD_EARLIEST_HOUR.get(period, profile.start_hour) * 60, end)
-            mode = self._transport_leg(modes, prev, c)
-            leg = self._intracity_leg_minutes(mode, prev, c)
-            arrival = clock + leg
+            mode = self._transport_leg(modes, state["prev"], c)
+            leg = self._intracity_leg_minutes(mode, state["prev"], c)
+            arrival = state["clock"] + leg
             if target_min is not None:
                 arrival = max(arrival, target_min)
             arrival = max(arrival, earliest)
             dur = duration_for(cat, int(c.get("avg_visit_duration") or 0))
             if arrival + dur > end:
-                return (False, clock, prev)
-            _push(_make_stop(c, mode, leg, arrival))
-            return (True, arrival + dur, c)
+                return False
+            stops.append(make_stop(c, mode, leg, arrival))
+            state["clock"] = arrival + dur
+            state["prev"]  = c
+            return True
 
-        clock = start
-        prev = anchor
-        lunch_done  = lunch_pick  is None
-        dinner_done = dinner_pick is None
+        def insert_meal_near_prev(target_min: int) -> bool:
+            """Find the food candidate closest to the current `prev` (geographic
+            opportunism), and schedule it. This keeps the day's path tight
+            instead of detouring to a high-scoring-but-far restaurant."""
+            if not food_pool:
+                return False
+            # Prefer sit-down for dinner if the slot allows.
+            prefer_sit_down = (target_min >= DINNER_ANCHOR)
+            candidates = list(food_pool)
+            candidates.sort(key=lambda f: (
+                # Lower is better. We add a small penalty when sit-down is
+                # preferred but the candidate is a cafe/fast-food (so the
+                # nearest sit-down wins ties).
+                haversine_km(state["prev"], f)
+                + (0.0 if (prefer_sit_down and f.get("category_key")
+                                                 in ("sit_down_dining", "food_and_drink"))
+                        else (0.5 if prefer_sit_down else 0.0))
+            ))
+            for food in candidates:
+                if schedule_one(food, target_min=target_min):
+                    food_pool.remove(food)
+                    return True
+            return False
 
-        i = 0
-        while i < len(nn):
-            c = nn[i]
-            # Probe (without committing) the natural arrival time of this POI.
-            # If it would land at/after the lunch (or dinner) anchor and we
-            # have not eaten yet, insert the meal first.
-            mode_probe = self._transport_leg(modes, prev, c)
-            leg_probe = self._intracity_leg_minutes(mode_probe, prev, c)
-            natural = clock + leg_probe
-            if not lunch_done and lunch_pick and natural >= LUNCH_ANCHOR:
-                ok, clock, prev = _try_schedule(lunch_pick, clock, prev, target_min=LUNCH_ANCHOR)
-                lunch_done = True   # whether or not it fit, don't retry forever
-                continue
-            if not dinner_done and dinner_pick and natural >= DINNER_ANCHOR:
-                ok, clock, prev = _try_schedule(dinner_pick, clock, prev, target_min=DINNER_ANCHOR)
-                dinner_done = True
-                continue
-            ok, clock, prev = _try_schedule(c, clock, prev)
-            i += 1
+        # Walk the optimised route. At each step, decide whether a meal
+        # should land first; either way, then place the route stop.
+        # The trigger uses the stop's POST-PERIOD-BUMP arrival (not just
+        # `clock + leg`) so a period-3 shopping POI that gets pushed from
+        # 10:50 to 13:00 by PERIOD_EARLIEST_HOUR still fires lunch first.
+        # After each meal insertion we recompute, because state.prev moved.
+        for stop in route:
+            while True:
+                mode_probe = self._transport_leg(modes, state["prev"], stop)
+                leg_probe = self._intracity_leg_minutes(mode_probe, state["prev"], stop)
+                period = period_for(stop.get("category_key", ""))
+                earliest = min(PERIOD_EARLIEST_HOUR.get(period, profile.start_hour) * 60, end)
+                arrival_if_scheduled = max(state["clock"] + leg_probe, earliest)
+                if not state["lunch_done"] and arrival_if_scheduled >= LUNCH_ANCHOR:
+                    inserted = insert_meal_near_prev(LUNCH_ANCHOR)
+                    state["lunch_done"] = True
+                    if inserted:
+                        continue
+                if not state["dinner_done"] and arrival_if_scheduled >= DINNER_ANCHOR:
+                    inserted = insert_meal_near_prev(DINNER_ANCHOR)
+                    state["dinner_done"] = True
+                    if inserted:
+                        continue
+                break
+            schedule_one(stop)
 
-        # If the schedule never reached the lunch/dinner anchor (e.g. arrival
-        # ate the morning) try to drop the meal cards in at their windows.
-        if not lunch_done and lunch_pick:
-            _try_schedule(lunch_pick, clock, prev, target_min=LUNCH_ANCHOR)
-            lunch_done = True
-            if stops:
-                last = stops[-1]
-                clock = self._minutes_of(last.arrival_time) + last.duration_minutes
-                prev = {"lat": last.lat, "lng": last.lng}
-        if not dinner_done and dinner_pick:
-            _try_schedule(dinner_pick, clock, prev, target_min=DINNER_ANCHOR)
+        # Final pass: insert meals if the clock never crossed the anchor.
+        if not state["lunch_done"]:
+            insert_meal_near_prev(LUNCH_ANCHOR)
+            state["lunch_done"] = True
+        if not state["dinner_done"]:
+            insert_meal_near_prev(DINNER_ANCHOR)
+
         return stops
 
     @staticmethod

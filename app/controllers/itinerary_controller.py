@@ -19,14 +19,15 @@ Routes (all JSON unless noted):
 
 import json
 from queue import Queue, Empty
-from threading import Thread
+from threading import Event, Thread
 
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
+from app.config import config
 from app.models.schemas import GenerateItineraryRequest, ValidationError
 from app.models.travel_profile import CATEGORIES
 from app.services.google_maps_service import begin_search_log, consume_search_log
-from app.services.itinerary_service import ItineraryService
+from app.services.itinerary_service import CancelledError, ItineraryService
 from app.services.llm_service import LLMService
 from app.utils.logger import get_logger
 
@@ -65,18 +66,32 @@ def _normalize_purposes(raw):
     return None  # invalid
 
 
-def _run_plan(body, on_stage=None):
+def _run_plan(body, on_stage=None, on_day_complete=None, cancel_check=None):
     """
     Pure-Python implementation of the combined plan flow. Shared by the
     synchronous /plan endpoint and the SSE /plan/stream variant.
 
+    Whether each LLM step runs is controlled by config.ini, not the request:
+      * [llm] use_for_profile   - profile derivation (default true)
+      * [llm] use_for_itinerary - per-day plan generation (default true)
+    The chosen path is echoed back in the response so the client can confirm.
+
+    Optional callbacks (used by the SSE endpoint):
+      * `on_stage(name, **info)`       - pipeline milestone reached.
+      * `on_day_complete(day_plan)`    - one DayPlan finished (arrival/return
+                                         cards already applied).
+      * `cancel_check()` -> bool       - True to abort between days
+                                         (raises CancelledError upstream).
+
     Returns a dict ready to ship to the client:
       {
-        "profile": { purposes, places, sliders, custom_categories },
-        "search_queries": [ {query, included_type, result_count, result_names}, ... ],
+        "profile": { purposes, places, sliders, custom_categories, used_llm },
+        "search_queries": [...],
         "itinerary": { ...ItineraryResponse... },
+        "flags": { use_llm_profile, use_llm_itinerary }   # from config.ini
       }
-    Raises ValidationError / ValueError on user-actionable problems.
+    Raises ValidationError / ValueError / CancelledError on user-actionable
+    problems.
     """
     purposes = _normalize_purposes(body.get("purpose") or [])
     if purposes is None:
@@ -87,29 +102,46 @@ def _run_plan(body, on_stage=None):
     dest_name = ((body.get("destination") or {}).get("name") if isinstance(body.get("destination"), dict)
                   else str(body.get("destination") or "")).strip()
 
+    use_llm_profile = config.use_llm_for_profile
+    use_llm_itin    = config.use_llm_for_itinerary
+
     # Reset Google Maps search log so consume_search_log() captures only this
     # request's calls (thread-local; safe under concurrent Flask requests).
     begin_search_log()
 
-    # Step 1: LLM derives sliders + custom_categories from purpose/places.
+    # Step 1: derive sliders + custom_categories from purpose/places. LLM or
+    # deterministic mapping depending on config.use_llm_for_profile.
     if on_stage:
-        on_stage("profile_started", purposes=purposes, places=places, destination=dest_name)
-    profile = _llm.generate_profile(purpose=purposes, places=places, destination=dest_name)
+        on_stage("profile_started", purposes=purposes, places=places,
+                 destination=dest_name, use_llm=use_llm_profile)
+    profile = _llm.generate_profile(
+        purpose=purposes, places=places, destination=dest_name,
+        use_llm=use_llm_profile,
+    )
+    profile_used_llm = use_llm_profile and _llm.available()
     if on_stage:
         on_stage(
             "profile_ready",
             sliders=profile.get("sliders", {}),
             custom_categories=profile.get("custom_categories", []),
+            used_llm=profile_used_llm,
         )
 
-    # Step 2: Splice the LLM profile into the itinerary request body and parse.
+    # Step 2: Splice the profile into the itinerary request body and parse.
     body_for_itin = dict(body)
     body_for_itin["sliders"] = profile.get("sliders", {})
     body_for_itin["custom_categories"] = profile.get("custom_categories", [])
     req = GenerateItineraryRequest.from_json(body_for_itin)
 
-    # Step 3: Run the planner, forwarding each pipeline stage to the client.
-    result = _service.generate(req, on_stage=on_stage)
+    # Step 3: Run the planner, forwarding each pipeline stage AND each
+    # finished day to the client. Cancellation is checked between days.
+    result = _service.generate(
+        req,
+        on_stage=on_stage,
+        on_day_complete=on_day_complete,
+        cancel_check=cancel_check,
+        use_llm_for_days=use_llm_itin,
+    )
 
     # Step 4: Drain the Google Maps search log produced during this request.
     search_queries = consume_search_log()
@@ -120,9 +152,14 @@ def _run_plan(body, on_stage=None):
             "places": places,
             "sliders": profile.get("sliders", {}),
             "custom_categories": profile.get("custom_categories", []),
+            "used_llm": profile_used_llm,
         },
         "search_queries": search_queries,
         "itinerary": result.to_dict(),
+        "flags": {
+            "use_llm_profile": use_llm_profile,
+            "use_llm_itinerary": use_llm_itin,
+        },
     }
 
 
@@ -216,16 +253,33 @@ def _sse_pack(event: str, data) -> str:
 @itinerary_bp.post("/itinerary/plan/stream")
 def plan_itinerary_stream():
     """
-    Same input as /plan, but returns Server-Sent Events:
+    Same input as /plan, but returns Server-Sent Events that arrive
+    progressively so the client can render each day as it's finished:
 
+      event: hello      -> stream is open
       event: stage      -> pipeline milestone (discovery, clustering, ...)
       event: profile    -> LLM-derived sliders + custom_categories
-      event: result     -> the full payload (profile + search_queries + itinerary)
-      event: error      -> something went wrong (message in `data`)
+      event: day        -> ONE finished DayPlan (with arrival/return cards
+                            already attached). Emitted as soon as the day is
+                            built; the client should append it immediately
+                            and start rendering even though day N+1 is still
+                            being computed.
+      event: result     -> end-of-stream summary: { profile, search_queries,
+                            flags, itinerary_meta: {destination, day_count,
+                            provider_used, hotel} }. Days are NOT repeated
+                            here - the client has already received them via
+                            `day` events.
+      event: error      -> something went wrong (message + status in `data`)
+      event: cancelled  -> the client disconnected; the worker stopped
+                            cleanly between days
 
-    The connection stays open with periodic `: heartbeat` comments so
-    intermediate proxies / mobile networks never time it out. Clients read
-    incrementally - no polling required.
+    Cancellation: when the client closes the fetch (browser AbortController
+    / mobile URLSessionTask.cancel), the generator's GeneratorExit is
+    caught, a threading.Event is set, and the worker thread checks it
+    between days and raises CancelledError to stop early.
+
+    Heartbeat: `:` comments are emitted every 10 s of inactivity to keep
+    intermediate proxies / mobile networks from killing the socket.
     """
     log.info("POST /api/itinerary/plan/stream")
     try:
@@ -236,15 +290,47 @@ def plan_itinerary_stream():
 
     q: "Queue" = Queue()
     SENTINEL = object()
+    cancel_event = Event()   # set when the SSE generator is closed
 
     def on_stage(name, **info):
         q.put(("stage", {"stage": name, **info}))
 
+    def on_day(day_plan):
+        # day_plan is a DayPlan dataclass; turn it into the JSON shape the
+        # client already knows from /plan's itinerary.days[i].
+        q.put(("day", day_plan.to_dict()))
+
+    def cancel_check() -> bool:
+        return cancel_event.is_set()
+
     def runner():
         try:
-            payload = _run_plan(body, on_stage=on_stage)
+            payload = _run_plan(
+                body,
+                on_stage=on_stage,
+                on_day_complete=on_day,
+                cancel_check=cancel_check,
+            )
+            # The full profile arrives right after the LLM analyses purpose+
+            # places; we emit it here too so a client that ignored the stage
+            # events still has a way to render the derived categories.
             q.put(("profile", payload["profile"]))
-            q.put(("result", payload))
+            # `day` events already covered the per-day stops, so the result
+            # event ships only the trip-level metadata + search log + flags.
+            itin = payload["itinerary"]
+            q.put(("result", {
+                "profile": payload["profile"],
+                "search_queries": payload["search_queries"],
+                "flags": payload["flags"],
+                "itinerary_meta": {
+                    "destination":   itin.get("destination"),
+                    "day_count":     itin.get("day_count"),
+                    "provider_used": itin.get("provider_used"),
+                    "hotel":         itin.get("hotel"),
+                },
+            }))
+        except CancelledError as exc:
+            q.put(("cancelled", {"reason": str(exc)}))
         except ValidationError as exc:
             q.put(("error", {"error": str(exc), "status": 422}))
         except ValueError as exc:
@@ -259,19 +345,23 @@ def plan_itinerary_stream():
 
     @stream_with_context
     def event_stream():
-        # Initial hello so the client knows the stream is alive.
-        yield _sse_pack("hello", {"ok": True})
-        while True:
-            try:
-                item = q.get(timeout=10)
-            except Empty:
-                # No event in 10s - emit a comment to keep the socket warm.
-                yield ": heartbeat\n\n"
-                continue
-            if item is SENTINEL:
-                return
-            event_name, data = item
-            yield _sse_pack(event_name, data)
+        try:
+            yield _sse_pack("hello", {"ok": True})
+            while True:
+                try:
+                    item = q.get(timeout=10)
+                except Empty:
+                    yield ": heartbeat\n\n"
+                    continue
+                if item is SENTINEL:
+                    return
+                event_name, data = item
+                yield _sse_pack(event_name, data)
+        except GeneratorExit:
+            # Client disconnected (closed tab, AbortController, mobile task
+            # cancel). Signal the worker to stop generating further days.
+            cancel_event.set()
+            raise
 
     headers = {
         "Cache-Control": "no-cache",

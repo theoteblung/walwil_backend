@@ -215,7 +215,16 @@
     <div class="custom-cats" id="customCats"></div>
 
     <button id="genBtn">Generate Itinerary</button>
+    <button id="cancelBtn" type="button" style="display:none; background:#dc2626; margin-top:6px">
+      Cancel
+    </button>
     <p class="muted" id="status"></p>
+    <p class="muted" style="margin-top:6px; font-size:11px">
+      Tip: toggle <code>[llm] use_for_profile</code> and
+      <code>use_for_itinerary</code> in <code>config.ini</code> to A/B test
+      the LLM against the deterministic fallback per step. The status line
+      below reports which path each step took.
+    </p>
   </div>
 
   <!-- RIGHT: output -->
@@ -236,12 +245,12 @@
 const API = "";  // same origin
 let dest = null, hotel = null, itinerary = null, destCountry = "", dragCtx = null;
 let arrivalFrom = null, returnTo = null;
-// Sliders + custom categories returned by /api/profile/generate. These come
-// from the LLM (or fallback) analysing the user's chosen purpose + place
-// chips and any freeform text they typed in. The user no longer adjusts
-// sliders by hand - the model decides priorities and confidences.
 let derivedSliders = {};
 let customCategories = [];
+// AbortController for the in-flight SSE fetch. Set by generate(), used by
+// the Cancel button. When aborted the backend's GeneratorExit handler sets
+// a threading.Event and the worker thread stops between days.
+let currentAbort = null;
 
 // ---- location autocomplete wiring (optional region filter) ----
 function wireAutocomplete(inputId, sugId, onPick, getRegion) {
@@ -315,7 +324,9 @@ async function generate() {
   }
 
   // One body, one fetch. The server derives the profile internally and
-  // streams progress back as Server-Sent Events.
+  // streams progress back as Server-Sent Events. The LLM-on/off switches
+  // live in config.ini (see [llm] use_for_profile / use_for_itinerary),
+  // so the body stays focused on trip inputs.
   const body = {
     purpose: purposes,
     places,
@@ -332,29 +343,48 @@ async function generate() {
   };
 
   document.getElementById("genBtn").disabled = true;
+  document.getElementById("cancelBtn").style.display = "block";
   status.textContent = "Connecting...";
-  // Reset the search-log panel for this run.
+  // Reset the search-log panel + output for this run, and start a fresh
+  // itinerary container that day events will append into incrementally.
+  document.getElementById("output").innerHTML = "";
   const searchPanel = document.getElementById("searchLog");
   if (searchPanel) searchPanel.innerHTML = "";
+  itinerary = { destination: "", day_count: 0, provider_used: "", hotel: {}, days: [] };
 
+  currentAbort = new AbortController();
   try {
-    await streamPlan(body, (event, data) => handleStreamEvent(event, data, status));
+    await streamPlan(body, (event, data) => handleStreamEvent(event, data, status),
+                      currentAbort.signal);
   } catch (e) {
-    status.textContent = "Request failed: " + e.message;
+    if (e.name === "AbortError") {
+      status.textContent = "Cancelled by user.";
+    } else {
+      status.textContent = "Request failed: " + e.message;
+    }
   } finally {
+    currentAbort = null;
     document.getElementById("genBtn").disabled = false;
+    document.getElementById("cancelBtn").style.display = "none";
   }
 }
+
+// Cancel button: aborts the in-flight fetch. The backend detects the
+// disconnect via GeneratorExit and stops between days.
+document.getElementById("cancelBtn").onclick = () => {
+  if (currentAbort) currentAbort.abort();
+};
 
 // Parse an SSE response body line-by-line. Each event is "event: NAME\n
 // data: JSON\n\n" - we accumulate bytes until we see a blank-line separator,
 // then dispatch. Works in browsers and is identical to what URLSession /
 // OkHttp will see on iOS / Android.
-async function streamPlan(body, onEvent) {
+async function streamPlan(body, onEvent, signal) {
   const res = await fetch(`${API}/api/itinerary/plan/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "Accept": "text/event-stream" },
-    body: JSON.stringify(body)
+    body: JSON.stringify(body),
+    signal,
   });
   if (!res.ok && res.status !== 200) {
     // Server returned an error before the stream started.
@@ -401,19 +431,76 @@ function handleStreamEvent(event, data, statusEl) {
     statusEl.textContent = "Profile derived. Discovering places...";
     return;
   }
+  if (event === "day") {
+    // One DayPlan landed. Append it to the in-flight itinerary and render
+    // ONLY that day (incremental UI - earlier days stay on screen as-is).
+    itinerary.days.push(data);
+    itinerary.day_count = itinerary.days.length;
+    appendDayCard(data);
+    statusEl.textContent = `Received day ${data.day_number}. Continuing...`;
+    return;
+  }
   if (event === "result") {
-    itinerary = data.itinerary;
-    statusEl.textContent = `Done (provider: ${itinerary.provider_used}). ` +
-                             `${data.search_queries.length} Google Maps queries.`;
+    // End-of-stream summary. The days already arrived via `day` events; this
+    // event carries metadata (destination / provider) + the Google Maps
+    // search log for validation + the LLM flags from config.ini.
+    const meta = data.itinerary_meta || {};
+    itinerary.destination   = meta.destination   || "";
+    itinerary.provider_used = meta.provider_used || "";
+    itinerary.hotel         = meta.hotel         || {};
+    const profSrc = (data.profile && data.profile.used_llm) ? "LLM" : "fallback";
+    const itinSrc = meta.provider_used === "fallback" ? "fallback" : `LLM (${meta.provider_used})`;
+    statusEl.textContent =
+      `Done. Profile: ${profSrc}. Itinerary: ${itinSrc}. ` +
+      `${data.search_queries.length} Google Maps queries.`;
     renderSearchLog(data.search_queries);
+    // Now that the trip metadata (hotel) is final, re-render so addHotelBookends
+    // can fold the hotel into days that don't have arrival/return cards.
     addHotelBookends(itinerary);
     renderItinerary(itinerary);
+    return;
+  }
+  if (event === "cancelled") {
+    statusEl.textContent = "Cancelled. " +
+      (itinerary.days.length
+        ? `${itinerary.days.length} day(s) kept.`
+        : "Nothing generated yet.");
     return;
   }
   if (event === "error") {
     statusEl.textContent = "Error: " + (data.error || "unknown");
     return;
   }
+}
+
+// Append one day card to the output as soon as the `day` event lands.
+// Mirrors what renderItinerary() does for a single day - we keep them as
+// independent calls so already-rendered days don't flicker when more arrive.
+function appendDayCard(day) {
+  const out = document.getElementById("output");
+  recomputeTimes(day);
+  const card = document.createElement("div");
+  card.className = "day-card";
+  card.dataset.dayNumber = day.day_number;
+  card.innerHTML = `<h3>Day ${day.day_number}: ${day.title}</h3>
+                    <p class="summary">${day.summary || ""}</p>`;
+  const list = document.createElement("div");
+  day.stops.forEach((s, si) => list.appendChild(stopEl(day, s, day.day_number - 1, si)));
+  card.appendChild(list);
+  const mapDiv = document.createElement("div");
+  mapDiv.className = "day-map";
+  mapDiv.id = `daymap-${day.day_number - 1}`;
+  card.appendChild(mapDiv);
+  const link = gmapsDirUrl(day);
+  if (link) {
+    const a = document.createElement("a");
+    a.href = link; a.target = "_blank"; a.rel = "noopener";
+    a.className = "maps-link";
+    a.textContent = "↗ Open this day's route in Google Maps";
+    card.appendChild(a);
+  }
+  out.appendChild(card);
+  drawDayMap(day, day.day_number - 1);
 }
 
 function renderSearchLog(queries) {

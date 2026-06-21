@@ -33,17 +33,22 @@ class LLMError(Exception):
 
 _SYSTEM = (
     "You are a travel itinerary planner. You receive a list of candidate places "
-    "for a SINGLE day that are already geographically close together. Select and "
-    "order the best ones into a realistic day, assign arrival times and visit "
-    "durations, write a one-sentence description per stop, and add a meal stop at "
-    "lunch/dinner if a food place is available. NEVER invent places that are not "
-    "in the candidate list. Reply with STRICT JSON only, no markdown."
+    "for a SINGLE day, already pre-ordered along the optimal driving route from "
+    "the hotel. Your job is to select the best ones and PRESERVE THAT ORDER. "
+    "The output schedule MUST follow a single geographic direction - never "
+    "back-track. If the route is north -> south, do not later return north; if "
+    "it starts west, do not jump east mid-day. Drop a candidate before "
+    "re-ordering it across the route. Add a lunch stop (12:00-14:00) and a "
+    "dinner stop (17:00-19:00) by picking food candidates that sit between "
+    "their neighbours - never detour for a meal. NEVER invent places that "
+    "are not in the candidate list. Reply with STRICT JSON only, no markdown."
 )
 
 
 def _build_prompt(day_number: int, context: Dict[str, Any], candidates: List[Dict]) -> str:
     cand_lines = [
         {
+            "order_hint": i,
             "place_id": c["place_id"],
             "name": c["name"],
             "category_key": c.get("category_key", ""),
@@ -51,7 +56,7 @@ def _build_prompt(day_number: int, context: Dict[str, Any], candidates: List[Dic
             "lat": c["lat"],
             "lng": c["lng"],
         }
-        for c in candidates
+        for i, c in enumerate(candidates)
     ]
     schema = {
         "title": "short day title",
@@ -69,9 +74,21 @@ def _build_prompt(day_number: int, context: Dict[str, Any], candidates: List[Dic
     return (
         f"Trip context: {json.dumps(context)}\n"
         f"This is DAY {day_number}.\n"
-        f"Candidate places (already near each other):\n{json.dumps(cand_lines, ensure_ascii=False)}\n\n"
+        "Candidate places (PRE-ORDERED along the optimal road route from the "
+        "hotel - lower order_hint comes first):\n"
+        f"{json.dumps(cand_lines, ensure_ascii=False)}\n\n"
         f"Return JSON exactly in this shape:\n{json.dumps(schema)}\n"
-        f"Start the day around 09:00. Keep it realistic - do not over-pack."
+        "ROUTING RULES (non-negotiable):\n"
+        "  * Keep the candidate order_hint ascending in your output. If you "
+        "    must drop one, drop it - DO NOT reorder it ahead of a smaller "
+        "    order_hint.\n"
+        "  * No back-tracking: every consecutive pair of stops must continue "
+        "    in roughly the same compass direction (a stop must be NEARER to "
+        "    the previous one than to the hotel anchor unless you've already "
+        "    finished the outbound leg).\n"
+        "  * Lunch must land between 12:00 and 14:00, dinner between 17:00 "
+        "    and 19:00, both using food candidates that sit on the route.\n"
+        "Start the day around 09:00. Keep it realistic - do not over-pack."
     )
 
 
@@ -114,13 +131,23 @@ class LLMService:
         purpose,
         places: List[str],
         destination: str = "",
+        use_llm: bool = True,
     ) -> Dict[str, Any]:
+        """
+        Map purpose + places to {sliders, custom_categories}.
+        When `use_llm=False` (or no LLM is configured), skip the model call
+        entirely and use the deterministic mapping. Lets a caller A/B test
+        the LLM-derived profile against the rules-based one.
+        """
         # Accept either a single purpose string (legacy) or a list (the
         # designer's screen is multi-select).
         if isinstance(purpose, str):
             purposes = [purpose] if purpose.strip() else []
         else:
             purposes = [str(p) for p in (purpose or []) if str(p).strip()]
+        if not use_llm:
+            log.info("generate_profile: use_llm=False, using deterministic mapping.")
+            return _fallback_profile(purposes, places)
         if not self.available():
             log.info("generate_profile: no LLM available, using deterministic mapping.")
             return _fallback_profile(purposes, places)

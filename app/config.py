@@ -76,6 +76,24 @@ class Config:
         return (self._get("llm", "provider", "local") or "local").lower()
 
     @property
+    def use_llm_for_profile(self) -> bool:
+        """
+        Master switch for the profile-derivation step. When false, the
+        purpose+places input is mapped via the deterministic table in
+        llm_service._fallback_profile instead of calling the model.
+        """
+        return self.get_bool("llm", "use_for_profile", True)
+
+    @property
+    def use_llm_for_itinerary(self) -> bool:
+        """
+        Master switch for per-day plan generation. When false, every day is
+        built by the rules-based scheduler (provider_used = 'fallback'),
+        even when an LLM is otherwise reachable.
+        """
+        return self.get_bool("llm", "use_for_itinerary", True)
+
+    @property
     def gemini_key(self) -> str:
         return self._get("llm", "gemini_api_key", "")
 
